@@ -90,8 +90,8 @@ every open window the moment you reload it.
 **Light on resources.** Around 10 MB of memory, no CPU while idle, and only the
 lines that changed get redrawn.
 
-Plus 24-bit color, scrollback, transparency, zoom, URL picking, bracketed paste and
-mouse reporting.
+Plus smooth scrolling, 24-bit color, scrollback, transparency, zoom, URL picking,
+bracketed paste and mouse reporting.
 
 ## Configuration
 

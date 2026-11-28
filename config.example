@@ -24,6 +24,9 @@ alpha:     1.0
 ! termname:        flint-256color   (st-256color also works)
 ! shell:           /bin/sh
 
+! smooth (animated) scrolling of the scrollback: on or off
+! smoothscroll:    on
+
 ! desktop notifications from programs (OSC 9 / 777 / 99): on, off, unfocused
 ! notify:          on
 ! notifycmd:       notify-send

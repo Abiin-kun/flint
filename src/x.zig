@@ -253,7 +253,7 @@ fn evcol(e: *c.XEvent) i32 {
 }
 
 fn evrow(e: *c.XEvent) i32 {
-    const py = limit(e.xbutton.y - config.borderpx, 0, win.th - 1);
+    const py = limit(e.xbutton.y - config.borderpx - flint.scrolloffset(), 0, win.th - 1);
     return @divTrunc(py, win.ch);
 }
 
@@ -561,6 +561,11 @@ pub fn xsetcolorname(i: i32, name: ?[*:0]const u8) bool {
 
 fn xclear(x1: i32, y1: i32, x2: i32, y2: i32) void {
     drawrect(&dc.col[if (isSet(MODE_REVERSE)) config.defaultfg else config.defaultbg], x1, y1, x2 - x1, y2 - y1);
+}
+
+pub fn xclearborders() void {
+    xclear(0, 0, win.w, config.borderpx);
+    xclear(0, config.borderpx + win.th, win.w, win.h);
 }
 
 pub fn xclearwin() void {
@@ -1015,7 +1020,7 @@ fn xinit(cols: c_uint, rows: c_uint) void {
 
 fn xmakeglyphfontspecs(specs: [*]c.XftGlyphFontSpec, glyphs: [*]Glyph, len: i32, x: i32, y: i32) i32 {
     const winx: f32 = @floatFromInt(config.borderpx + x * win.cw);
-    const winy: f32 = @floatFromInt(config.borderpx + y * win.ch);
+    const winy: f32 = @floatFromInt(config.borderpx + y * win.ch + flint.scrolloffset());
     var prevmode: u16 = std.math.maxInt(u16);
     var font: *Font = &dc.font;
     var frcflags: i32 = FRC_NORMAL;
@@ -1122,7 +1127,7 @@ fn xdrawglyphfontspecs(specs: [*]const c.XftGlyphFontSpec, base_in: Glyph, len: 
     var base = base_in;
     const charlen = len * (if ((base.mode & flint.ATTR_WIDE) != 0) @as(i32, 2) else 1);
     const winx = config.borderpx + x * win.cw;
-    const winy = config.borderpx + y * win.ch;
+    const winy = config.borderpx + y * win.ch + flint.scrolloffset();
     const width = charlen * win.cw;
     var revfg: c.XftColor = undefined;
     var revbg: c.XftColor = undefined;
@@ -1660,7 +1665,8 @@ fn run() void {
             }
         }
 
-        if (ttyready or xev) {
+        const animating = flint.smoothstep();
+        if ((ttyready or xev) and !animating) {
             if (!drawing) {
                 trigger = now;
                 if (isSet(MODE_BLINK)) win.mode ^= MODE_BLINK;
@@ -1684,6 +1690,7 @@ fn run() void {
             }
         }
 
+        if (flint.smoothactive()) timeout = if (timeout < 0) 8 else @min(timeout, 8);
         flint.draw();
         _ = c.XFlush(xw.dpy);
         drawing = false;

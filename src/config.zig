@@ -48,6 +48,7 @@ pub var bellvolume: c_int = 0;
 pub var termname: [*:0]const u8 = "flint-256color";
 
 pub var notify: @import("notify.zig").Mode = .always;
+pub var smoothscroll = true;
 pub var notifycmd: [*:0]const u8 = "notify-send";
 
 pub var tabspaces: u32 = 8;
@@ -105,8 +106,8 @@ const MODKEY = c.Mod1Mask;
 const TERMMOD = c.Mod4Mask | c.ShiftMask;
 
 pub const mkeys = [_]flint.MouseKey{
-    x.mousekey(c.Button4, XK_NO_MOD, flint.kscrollup, .{ .i = mousescrollincrement }),
-    x.mousekey(c.Button5, XK_NO_MOD, flint.kscrolldown, .{ .i = mousescrollincrement }),
+    x.mousekey(c.Button4, XK_NO_MOD, flint.wheelup, .{ .i = mousescrollincrement }),
+    x.mousekey(c.Button5, XK_NO_MOD, flint.wheeldown, .{ .i = mousescrollincrement }),
     x.mousekey(c.Button4, c.Mod4Mask, x.zoom, .{ .f = 1 }),
     x.mousekey(c.Button5, c.Mod4Mask, x.zoom, .{ .f = -1 }),
 };

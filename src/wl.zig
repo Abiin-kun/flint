@@ -115,6 +115,7 @@ var ptr_x: f64 = 0;
 var ptr_y: f64 = 0;
 var buttons_down: u32 = 0;
 var scroll_acc: f64 = 0;
+var axis_finger = false;
 
 var primary_text: ?[*:0]u8 = null;
 var clipboard_text: ?[*:0]u8 = null;
@@ -277,6 +278,12 @@ fn fillrect(col: *const Color, x: i32, y: i32, w: i32, h: i32) void {
 
 fn xclear(x1: i32, y1: i32, x2: i32, y2: i32) void {
     fillrect(&colors[if (isSet(MODE_REVERSE)) config.defaultfg else config.defaultbg], x1, y1, x2 - x1, y2 - y1);
+}
+
+pub fn xclearborders() void {
+    if (cr == null) return;
+    xclear(0, 0, win.w, config.borderpx);
+    xclear(0, config.borderpx + win.th, win.w, win.h);
 }
 
 pub fn xclearwin() void {
@@ -570,7 +577,7 @@ fn unloadfonts() void {
 
 fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32) i32 {
     const winx: f64 = @floatFromInt(config.borderpx + x * win.cw);
-    const winy: f64 = @floatFromInt(config.borderpx + y * win.ch);
+    const winy: f64 = @floatFromInt(config.borderpx + y * win.ch + flint.scrolloffset());
     var prevmode: u16 = std.math.maxInt(u16);
     var font: *Font = &dfont;
     var frcflags: i32 = FRC_NORMAL;
@@ -700,7 +707,7 @@ fn drawglyphfontspecs(specs: [*]const Spec, base_in: Glyph, len: i32, x: i32, y:
     var base = base_in;
     const charlen = len * (if ((base.mode & flint.ATTR_WIDE) != 0) @as(i32, 2) else 1);
     const winx = config.borderpx + x * win.cw;
-    const winy = config.borderpx + y * win.ch;
+    const winy = config.borderpx + y * win.ch + flint.scrolloffset();
     const width = charlen * win.cw;
 
     if ((base.mode & flint.ATTR_ITALIC) != 0 and (base.mode & flint.ATTR_BOLD) != 0) {
@@ -1464,7 +1471,7 @@ fn evcol() i32 {
 
 fn evrow() i32 {
     const py: i32 = @intFromFloat(ptr_y);
-    return @divTrunc(limit(py - config.borderpx, 0, win.th - 1), win.ch);
+    return @divTrunc(limit(py - config.borderpx - flint.scrolloffset(), 0, win.th - 1), win.ch);
 }
 
 fn mousesel(done: bool) void {
@@ -1579,6 +1586,10 @@ fn ptr_button(_: ?*anyopaque, _: ?*c.struct_wl_pointer, serial: u32, _: u32, but
 fn ptr_axis(_: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, axis: u32, value: c.wl_fixed_t) callconv(.c) void {
     if (!running or axis != c.WL_POINTER_AXIS_VERTICAL_SCROLL) return;
     wakeup = true;
+    if (axis_finger and config.smoothscroll and !isSet(MODE_MOUSE) and !flint.tisaltscr() and modmask() & ~config.ignoremod == 0) {
+        flint.smoothscroll(-c.wl_fixed_to_double(value), false);
+        return;
+    }
     scroll_acc += c.wl_fixed_to_double(value);
     while (scroll_acc <= -10) : (scroll_acc += 10) {
         bpress(4);
@@ -1590,10 +1601,18 @@ fn ptr_axis(_: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, axis: u32, value: 
     }
 }
 
-fn ptr_frame(_: ?*anyopaque, _: ?*c.struct_wl_pointer) callconv(.c) void {}
-fn ptr_axis_source(_: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32) callconv(.c) void {}
+fn ptr_frame(_: ?*anyopaque, _: ?*c.struct_wl_pointer) callconv(.c) void {
+    axis_finger = false;
+}
+fn ptr_axis_source(_: ?*anyopaque, _: ?*c.struct_wl_pointer, source: u32) callconv(.c) void {
+    axis_finger = source == c.WL_POINTER_AXIS_SOURCE_FINGER;
+}
 fn ptr_axis_stop(_: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: u32) callconv(.c) void {
     scroll_acc = 0;
+    if (running and config.smoothscroll) {
+        flint.smoothsettle();
+        wakeup = true;
+    }
 }
 fn ptr_axis_discrete(_: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: i32) callconv(.c) void {}
 
@@ -1820,8 +1839,9 @@ fn run() void {
 
         const xev = wakeup or keyrepeat;
         wakeup = false;
-        if (pr > 0 and !ttyready and !xev) continue;
-        if (ttyready or xev) {
+        if (pr > 0 and !ttyready and !xev and !flint.smoothactive()) continue;
+        const animating = flint.smoothstep();
+        if ((ttyready or xev) and !animating) {
             if (!drawing) {
                 trigger = now;
                 if (isSet(MODE_BLINK)) win.mode ^= MODE_BLINK;
@@ -1844,6 +1864,7 @@ fn run() void {
             }
         }
 
+        if (flint.smoothactive()) timeout = if (timeout < 0) 8 else @min(timeout, 8);
         flint.draw();
         drawing = false;
     }

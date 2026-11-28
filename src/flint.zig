@@ -960,6 +960,7 @@ pub fn kscrolldown(a: *const Arg) void {
         selscroll(0, -n);
         tfulldirt();
     }
+    smoothreset();
 }
 
 pub fn kscrollup(a: *const Arg) void {
@@ -971,6 +972,105 @@ pub fn kscrollup(a: *const Arg) void {
         selscroll(0, n);
         tfulldirt();
     }
+    smoothreset();
+}
+
+pub fn wheelup(a: *const Arg) void {
+    if (!config.smoothscroll) return kscrollup(a);
+    smoothscroll(@as(f64, @floatFromInt(a.i)) * cellh(), true);
+}
+
+pub fn wheeldown(a: *const Arg) void {
+    if (!config.smoothscroll) return kscrolldown(a);
+    smoothscroll(-@as(f64, @floatFromInt(a.i)) * cellh(), true);
+}
+
+var scrollpx: i32 = 0;
+var smooth_pos: f64 = 0;
+var smooth_target: f64 = 0;
+var smooth_anim = false;
+var smooth_last: c.struct_timespec = .{};
+
+pub fn scrolloffset() i32 {
+    return scrollpx;
+}
+
+fn cellh() f64 {
+    return @floatFromInt(@max(1, x.xcellsize().h));
+}
+
+fn smoothsync() void {
+    smooth_pos = @as(f64, @floatFromInt(term.scr)) * cellh() + @as(f64, @floatFromInt(scrollpx));
+    smooth_target = smooth_pos;
+    smooth_anim = false;
+}
+
+fn smoothreset() void {
+    if (scrollpx != 0) {
+        scrollpx = 0;
+        tfulldirt();
+    }
+    smoothsync();
+}
+
+fn smoothapply() void {
+    const ch = cellh();
+    var lines: i32 = @intFromFloat(@floor(smooth_pos / ch));
+    var px: i32 = @intFromFloat(@round(smooth_pos - @as(f64, @floatFromInt(lines)) * ch));
+    if (px >= @as(i32, @intFromFloat(ch))) {
+        lines += 1;
+        px = 0;
+    }
+    if (lines != term.scr) {
+        selscroll(0, lines - term.scr);
+        term.scr = lines;
+        tfulldirt();
+    }
+    if (px != scrollpx) {
+        scrollpx = px;
+        tfulldirt();
+    }
+}
+
+pub fn smoothscroll(dpx: f64, animate: bool) void {
+    const maxpx = @as(f64, HISTSIZE - 1) * cellh();
+    smooth_target = std.math.clamp(smooth_target + dpx, 0, maxpx);
+    if (!animate) {
+        smooth_pos = smooth_target;
+        smooth_anim = false;
+        smoothapply();
+    } else if (!smooth_anim) {
+        smooth_anim = true;
+        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &smooth_last);
+    }
+}
+
+pub fn smoothsettle() void {
+    const ch = cellh();
+    smooth_target = @round(smooth_target / ch) * ch;
+    if (smooth_target != smooth_pos and !smooth_anim) {
+        smooth_anim = true;
+        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &smooth_last);
+    }
+}
+
+pub fn smoothactive() bool {
+    return smooth_anim;
+}
+
+pub fn smoothstep() bool {
+    if (!smooth_anim) return false;
+    var now: c.struct_timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
+    const dt = @max(timediff(now, smooth_last), 0);
+    smooth_last = now;
+    smooth_pos += (smooth_target - smooth_pos) * (1 - @exp(-dt / 35.0));
+    if (@abs(smooth_target - smooth_pos) < 0.5) {
+        smooth_pos = smooth_target;
+        smooth_anim = false;
+    }
+    smoothapply();
+    return true;
 }
 
 fn swapLines(a: *Line, b: *Line) void {
@@ -1006,8 +1106,10 @@ fn tscrollup(orig: i32, n_in: i32, copyhist: bool) void {
         swapLines(&term.hist[idx(term.histi)], &term.line[idx(orig)]);
     }
 
-    if (term.scr > 0 and term.scr < HISTSIZE)
+    if (term.scr > 0 and term.scr < HISTSIZE) {
         term.scr = @min(term.scr + n, HISTSIZE - 1);
+        smoothsync();
+    }
 
     tclearregion(0, orig, term.col - 1, orig + n - 1);
     tsetdirt(orig + n, term.bot);
@@ -2343,6 +2445,7 @@ pub fn tresize(col_in: i32, row: i32) void {
         tcursor(CURSOR_LOAD);
     }
     term.c = saved;
+    smoothreset();
 }
 
 pub fn resettitle() void {
@@ -2350,6 +2453,7 @@ pub fn resettitle() void {
 }
 
 fn drawregion(x1: i32, y1: i32, x2: i32, y2: i32) void {
+    if (scrollpx > 0) x.xdrawline(tline(y1 - 1), x1, y1 - 1, x2);
     var y = y1;
     while (y < y2) : (y += 1) {
         if (!term.dirty[idx(y)]) continue;
@@ -2372,13 +2476,14 @@ pub fn draw() void {
 
     dirtyimagerows();
     drawregion(0, 0, term.col, term.row);
-    if (term.scr == 0) {
+    if (term.scr == 0 and scrollpx == 0) {
         x.xdrawcursor(cx, term.c.y, term.line[idx(term.c.y)][idx(cx)], term.ocx, term.ocy, term.line[idx(term.ocy)][idx(term.ocx)], term.line[idx(term.ocy)], term.col);
     }
     term.ocx = cx;
     term.ocy = term.c.y;
     drawimages(true);
     drawimages(false);
+    if (scrollpx != 0) x.xclearborders();
     x.xfinishdraw();
 
     var now: c.struct_timespec = undefined;
@@ -2730,7 +2835,7 @@ fn drawimages(below: bool) void {
         if (!imgdraw[oi] or (img.z < 0) != below) continue;
         const rows = visiblerows(img) orelse continue;
         const row = img.row + term.scr;
-        x.xdrawimage(img.handle, img.width, img.height, img.col * cell.w + img.xoff, row * cell.h + img.yoff);
+        x.xdrawimage(img.handle, img.width, img.height, img.col * cell.w + img.xoff, row * cell.h + img.yoff + scrollpx);
         textrows = .{ @min(textrows[0], rows[0]), @max(textrows[1], rows[1]) };
     }
     if (below) {

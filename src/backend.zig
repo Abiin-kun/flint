@@ -270,6 +270,9 @@ pub fn xloadcols() void {
 pub fn xsetcolorname(i: i32, name: ?[*:0]const u8) bool {
     return if (isWl()) wl.xsetcolorname(i, name) else x.xsetcolorname(i, name);
 }
+pub fn xclearborders() void {
+    if (isWl()) wl.xclearborders() else x.xclearborders();
+}
 pub fn xclearwin() void {
     if (isWl()) wl.xclearwin() else x.xclearwin();
 }

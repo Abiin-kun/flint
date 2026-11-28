@@ -10,6 +10,7 @@ const Settings = struct {
     termname: [*:0]const u8,
     notify: @TypeOf(config.notify),
     notifycmd: [*:0]const u8,
+    smoothscroll: bool,
     shell: [*:0]const u8,
     borderpx: c_int,
     bellvolume: c_int,
@@ -37,6 +38,7 @@ fn snapshot() Settings {
         .termname = config.termname,
         .notify = config.notify,
         .notifycmd = config.notifycmd,
+        .smoothscroll = config.smoothscroll,
         .shell = config.shell,
         .borderpx = config.borderpx,
         .bellvolume = config.bellvolume,
@@ -58,6 +60,7 @@ fn restore(s: Settings) void {
     config.termname = s.termname;
     config.notify = s.notify;
     config.notifycmd = s.notifycmd;
+    config.smoothscroll = s.smoothscroll;
     config.shell = s.shell;
     config.borderpx = s.borderpx;
     config.bellvolume = s.bellvolume;
@@ -236,6 +239,9 @@ fn apply(key: []const u8, v: [*:0]const u8) bool {
         } else {
             config.notify = .always;
         }
+    } else if (eq(u8, key, "smoothscroll")) {
+        const val = std.mem.span(v);
+        config.smoothscroll = !(eq(u8, val, "off") or eq(u8, val, "false") or eq(u8, val, "no") or eq(u8, val, "0"));
     } else if (eq(u8, key, "notifycmd")) {
         config.notifycmd = v;
     } else if (eq(u8, key, "shell")) {
