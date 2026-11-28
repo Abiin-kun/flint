@@ -1,0 +1,70 @@
+! flint config file
+! Copy to ~/.config/flint/config (or $XDG_CONFIG_HOME/flint/config).
+! Reload a running flint with: kill -USR1 $(pidof flint)
+!
+! Syntax:  key: value   or   key = value
+! Lines starting with ! or # are comments.
+! "#define NAME value" creates a variable; use it as a whole value.
+! Xresources-style "flint." / "st." / "*" prefixes are accepted, other prefixes
+! (Xft., tabbed., ...) are ignored, so an Xresources file mostly works as is.
+
+font:      Fira Code:style:medium:pixelsize=15
+! font2:   Symbols Nerd Font:pixelsize=15
+
+borderpx:  20
+alpha:     1.0
+
+! cwscale:         1.0
+! chscale:         1.0
+! cursorshape:     1      (0-8, see src/config.zig)
+! cursorthickness: 2
+! blinktimeout:    800
+! bellvolume:      0
+! tabspaces:       8
+! termname:        flint-256color   (st-256color also works)
+! shell:           /bin/sh
+
+! desktop notifications from programs (OSC 9 / 777 / 99): on, off, unfocused
+! notify:          on
+! notifycmd:       notify-send
+
+#define base00 #0d0518
+#define base01 #160a28
+#define base02 #7c3aed
+#define base03 #a78bfa
+#define base04 #00f0ff
+#define base05 #e2d9f3
+#define base06 #f8fafc
+#define base07 #ffffff
+
+#define base08 #ff557f
+#define base09 #00f0ff
+#define base0A #ffe600
+#define base0B #00ffaa
+#define base0C #00f0ff
+#define base0D #7c3aed
+#define base0E #bd93f9
+#define base0F #94a3b8
+
+foreground:   base05
+background:   base00
+cursorColor:  base04
+! reverseCursor: base02
+
+color0:       base00
+color1:       base08
+color2:       base0B
+color3:       base0A
+color4:       base0D
+color5:       base0E
+color6:       base0C
+color7:       base05
+
+color8:       base03
+color9:       base08
+color10:      base0B
+color11:      base0A
+color12:      base0D
+color13:      base0E
+color14:      base0C
+color15:      base07

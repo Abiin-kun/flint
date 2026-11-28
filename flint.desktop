@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=flint
+Comment=simple terminal emulator for X
+Icon=flint
+Exec=flint
+Categories=System;TerminalEmulator
+StartupWMClass=flint
