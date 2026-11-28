@@ -137,6 +137,9 @@ pub const UTF_SIZ = 4;
 const ESC_BUF_SIZ = 128 * UTF_SIZ;
 const ESC_ARG_SIZ = 16;
 const STR_BUF_SIZ = ESC_BUF_SIZ;
+// OSC 52 clipboard payloads and OSC 8 links can be far larger than
+// STR_BUF_SIZ; the buffer grows on demand up to this cap.
+const STR_BUF_MAX = 16 << 20;
 const STR_ARG_SIZ = ESC_ARG_SIZ;
 pub const HISTSIZE = 2000;
 
@@ -225,7 +228,7 @@ const CSIEscape = struct {
 
 const STREscape = struct {
     type: u8 = 0,
-    buf: [STR_BUF_SIZ]u8 = undefined,
+    buf: []u8 = &.{},
     len: usize = 0,
     args: [STR_ARG_SIZ]?[*:0]u8 = @splat(null),
     narg: usize = 0,
@@ -1681,11 +1684,19 @@ fn csihandleKnown() bool {
             tmoveato(term.c.x, arg[0] - 1);
         },
         'h' => tsetmode(e.priv, true, arg[0..e.narg]),
-        'm' => tsetattr(arg, e.narg),
+        'm' => {
+            // CSI ? Pm m is the XTQMODKEYS query, not SGR.
+            if (e.priv) return false;
+            tsetattr(arg, e.narg);
+        },
         'n' => {
             if (arg[0] == 6) {
+                // CSI ? 6 n (DECXCPR) is answered with CSI ? row ; col ; page R.
                 var buf: [40]u8 = undefined;
-                const s = std.fmt.bufPrint(&buf, "\x1b[{d};{d}R", .{ term.c.y + 1, term.c.x + 1 }) catch unreachable;
+                const s = (if (e.priv)
+                    std.fmt.bufPrint(&buf, "\x1b[?{d};{d};1R", .{ term.c.y + 1, term.c.x + 1 })
+                else
+                    std.fmt.bufPrint(&buf, "\x1b[{d};{d}R", .{ term.c.y + 1, term.c.x + 1 })) catch unreachable;
                 ttywrite(s, false);
             }
         },
@@ -1696,8 +1707,16 @@ fn csihandleKnown() bool {
             tsetscroll(arg[0] - 1, arg[1] - 1);
             tmoveato(0, 0);
         },
-        's' => tcursor(CURSOR_SAVE),
-        'u' => tcursor(CURSOR_LOAD),
+        // CSI ? Pm s is XTSAVE and CSI ? u is the kitty keyboard query;
+        // neither may touch the saved cursor.
+        's' => {
+            if (e.priv) return false;
+            tcursor(CURSOR_SAVE);
+        },
+        'u' => {
+            if (e.priv) return false;
+            tcursor(CURSOR_LOAD);
+        },
         't' => {
             if (e.priv) return false;
             const cell = x.xcellsize();
@@ -1852,7 +1871,7 @@ fn strhandle() void {
 fn strrest(k: usize) ?[*:0]u8 {
     const e = &strescseq;
     if (k >= e.narg) return null;
-    const start = @intFromPtr(e.args[k].?) - @intFromPtr(&e.buf);
+    const start = @intFromPtr(e.args[k].?) - @intFromPtr(e.buf.ptr);
     for (e.buf[start..e.len]) |*ch| {
         if (ch.* == 0) ch.* = ';';
     }
@@ -1892,7 +1911,29 @@ fn strdump() void {
 }
 
 fn strreset() void {
-    strescseq = .{};
+    const e = &strescseq;
+    // Give back the memory of an unusually large sequence.
+    if (e.buf.len > 64 << 10) {
+        e.buf = xrealloc(u8, e.buf.ptr, STR_BUF_SIZ)[0..STR_BUF_SIZ];
+    }
+    e.type = 0;
+    e.len = 0;
+    e.narg = 0;
+    e.args = @splat(null);
+}
+
+// Makes room for n bytes in the string-sequence buffer. Fails only past
+// STR_BUF_MAX, where the rest of the sequence is dropped.
+fn strreserve(n: usize) bool {
+    const e = &strescseq;
+    if (n <= e.buf.len) return true;
+    if (n > STR_BUF_MAX) return false;
+    var cap = @max(e.buf.len, STR_BUF_SIZ);
+    while (cap < n) cap *= 2;
+    cap = @min(cap, STR_BUF_MAX);
+    const old: ?[*]u8 = if (e.buf.len == 0) null else e.buf.ptr;
+    e.buf = xrealloc(u8, old, cap)[0..cap];
+    return true;
 }
 
 pub fn sendbreak(_: *const Arg) void {
@@ -2053,6 +2094,7 @@ fn tdectest(ch: u8) void {
 fn tstrsequence(ch_in: u8) void {
     var ch = ch_in;
     strreset();
+    _ = strreserve(STR_BUF_SIZ);
 
     switch (ch) {
         0x90 => {
@@ -2205,6 +2247,69 @@ fn eschandle(ascii: u8) bool {
     return true;
 }
 
+// Tracks the last character printed so that the codepoints which extend it
+// into one emoji (VS16, ZWJ sequences, skin tones, flag pairs) take the
+// width applications expect: two columns for the whole emoji.
+var grapheme: struct {
+    valid: bool = false,
+    // cell of the last printed character
+    x: i32 = 0,
+    y: i32 = 0,
+    wide: bool = false,
+    // an unpaired regional indicator, waiting for the second half of a flag
+    ri: bool = false,
+    // a ZWJ followed a wide character: the next character joins it
+    zwj: bool = false,
+    // cursor state right after it; anything else in between breaks the cluster
+    cx: i32 = 0,
+    cy: i32 = 0,
+    wrap: bool = false,
+} = .{};
+
+fn graphemeat() bool {
+    const g = &grapheme;
+    return g.valid and term.c.x == g.cx and term.c.y == g.cy and
+        ((term.c.state & CURSOR_WRAPNEXT) != 0) == g.wrap;
+}
+
+fn graphememark() void {
+    grapheme.cx = term.c.x;
+    grapheme.cy = term.c.y;
+    grapheme.wrap = (term.c.state & CURSOR_WRAPNEXT) != 0;
+}
+
+fn isregional(u: Rune) bool {
+    return between(u, 0x1F1E6, 0x1F1FF);
+}
+
+// Turns the narrow character of the current cluster into a wide one.
+fn graphemewiden() void {
+    const g = &grapheme;
+    if (g.wide) return;
+    // At the right margin there is no column to grow into.
+    if (g.wrap or g.x + 1 >= term.col) return;
+
+    const l = term.line[idx(g.y)];
+    const nx = idx(g.x + 1);
+    if ((l[nx].mode & ATTR_WIDE) != 0 and g.x + 2 < term.col) {
+        l[nx + 1].u = ' ';
+        l[nx + 1].mode &= ~ATTR_WDUMMY;
+    }
+    l[idx(g.x)].mode |= ATTR_WIDE;
+    l[nx].u = 0;
+    l[nx].mode = ATTR_WDUMMY;
+    term.dirty[idx(g.y)] = true;
+    g.wide = true;
+
+    if (g.x + 2 < term.col) {
+        tmoveto(g.x + 2, g.y);
+    } else {
+        tmoveto(g.x, g.y);
+        term.c.state |= CURSOR_WRAPNEXT;
+    }
+    graphememark();
+}
+
 fn tputc(u: Rune) void {
     var cbuf: [UTF_SIZ]u8 = undefined;
     var width: i32 = 1;
@@ -2251,9 +2356,7 @@ fn tputc(u: Rune) void {
                 return;
             }
 
-            if (strescseq.len + len >= strescseq.buf.len - 1) {
-                return;
-            }
+            if (!strreserve(strescseq.len + len + 1)) return;
 
             @memcpy(strescseq.buf[strescseq.len .. strescseq.len + len], cbuf[0..len]);
             strescseq.len += len;
@@ -2262,9 +2365,11 @@ fn tputc(u: Rune) void {
     }
 
     if (control) {
+        grapheme.valid = false;
         tcontrolcode(@truncate(u));
         return;
     } else if ((term.esc & ESC_START) != 0) {
+        grapheme.valid = false;
         if ((term.esc & ESC_CSI) != 0) {
             csiescseq.buf[csiescseq.len] = @truncate(u);
             csiescseq.len += 1;
@@ -2286,6 +2391,35 @@ fn tputc(u: Rune) void {
         term.esc = 0;
         return;
     }
+    // A cell holds one codepoint, so zero-width characters (combining marks,
+    // ZWJ, variation selectors) have nowhere to go. Writing one into the next
+    // cell left stray glyphs, and at the right margin it forced a pending
+    // wrap, pushing the cursor a line below where the application thinks it is.
+    // They are dropped, apart from their effect on emoji width.
+    if (width == 0) {
+        if (graphemeat()) switch (u) {
+            0xFE0F => graphemewiden(),
+            0x200D => grapheme.zwj = grapheme.wide,
+            else => {},
+        };
+        return;
+    }
+
+    if (graphemeat()) {
+        // The rest of a ZWJ sequence or a skin tone belongs to the emoji
+        // already on screen; only its first codepoint is drawn.
+        if (grapheme.zwj) {
+            grapheme.zwj = false;
+            return;
+        }
+        if (grapheme.wide and between(u, 0x1F3FB, 0x1F3FF)) return;
+        if (grapheme.ri and isregional(u)) {
+            grapheme.ri = false;
+            graphemewiden();
+            return;
+        }
+    }
+
     if (sel.ob.x != -1 and between(term.c.y, sel.ob.y, sel.oe.y)) selclear();
 
     var l = term.line[idx(term.c.y)];
@@ -2310,6 +2444,13 @@ fn tputc(u: Rune) void {
     }
 
     tsetchar(u, &term.c.attr, term.c.x, term.c.y);
+    grapheme = .{
+        .valid = true,
+        .x = term.c.x,
+        .y = term.c.y,
+        .wide = width == 2,
+        .ri = isregional(u),
+    };
 
     if (width == 2) {
         gp[0].mode |= ATTR_WIDE;
@@ -2327,6 +2468,7 @@ fn tputc(u: Rune) void {
     } else {
         term.c.state |= CURSOR_WRAPNEXT;
     }
+    graphememark();
 }
 
 fn twrite(buf: []const u8, show_ctrl: bool) usize {
