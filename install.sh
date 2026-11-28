@@ -5,7 +5,17 @@ ZIG_VERSION=0.17.1
 ZIG_MIN_MINOR=17
 FLINT_VERSION=0.8.5
 
-SRC_DIR=$(cd "$(dirname "$0")" && pwd)
+FLINT_REPO=${FLINT_REPO:-https://github.com/Abiin-kun/flint}
+FLINT_REF=${FLINT_REF:-main}
+REMOTE_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/flint/src
+
+SRC_DIR=
+case $0 in
+    *install.sh)
+        d=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || d=
+        if [ -n "$d" ] && [ -f "$d/build.zig" ] && [ -f "$d/src/main.zig" ]; then SRC_DIR=$d; fi
+        ;;
+esac
 CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/flint-install
 CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/flint
 CONFIG_FILE=$CONFIG_DIR/config
@@ -85,8 +95,11 @@ banner() {
 usage() {
     cat <<EOF
 Usage: ./install.sh [options]
+       curl -fsSL https://raw.githubusercontent.com/Abiin-kun/flint/main/install.sh | sh -s -- [options]
 
 Builds flint with Zig, installs it and helps you create ~/.config/flint/config.
+When run outside a source checkout, the source is downloaded to
+$REMOTE_DIR first.
 
 Options:
   --prefix DIR      install prefix (default: /usr/local)
@@ -101,30 +114,6 @@ Options:
   -h, --help        show this help
 EOF
 }
-
-while [ $# -gt 0 ]; do
-    case $1 in
-        --prefix) [ $# -ge 2 ] || die "--prefix needs a directory"; PREFIX=$2; shift ;;
-        --prefix=*) PREFIX=${1#*=} ;;
-        --user) USER_INSTALL=1; PREFIX=$HOME/.local ;;
-        --no-wayland) WAYLAND=0 ;;
-        --zig) [ $# -ge 2 ] || die "--zig needs a path"; ZIG=$2; shift ;;
-        --zig=*) ZIG=${1#*=} ;;
-        --config) [ $# -ge 2 ] || die "--config needs a value"; CONFIG_MODE=$2; shift ;;
-        --config=*) CONFIG_MODE=${1#*=} ;;
-        --config-only) ACTION=config ;;
-        -y|--yes) ASSUME_YES=1 ;;
-        --uninstall) ACTION=uninstall ;;
-        -h|--help) usage; exit 0 ;;
-        *) usage >&2; die "unknown option: $1" ;;
-    esac
-    shift
-done
-
-BINDIR=$PREFIX/bin
-MANDIR=$PREFIX/share/man
-SHAREDIR=$PREFIX/share
-ICON=$SHAREDIR/pixmaps/flint.png
 
 pick_sudo() {
     d=$PREFIX
@@ -346,21 +335,21 @@ install_files() {
     pick_sudo
     [ -n "$SUDO" ] && info "installing to ${B}$PREFIX${R} with $SUDO"
     $SUDO mkdir -p "$BINDIR" "$MANDIR/man1" "$SHAREDIR/pixmaps" "$SHAREDIR/applications" "$SHAREDIR/flint"
-    $SUDO install -m 755 zig-out/bin/flint flint-copyout flint-urlhandler "$BINDIR/"
+    $SUDO install -m 755 zig-out/bin/flint scripts/flint-copyout scripts/flint-urlhandler "$BINDIR/"
     ok "binaries     ${D}$BINDIR/{flint,flint-copyout,flint-urlhandler}${R}"
-    sed "s/VERSION/$FLINT_VERSION/g" flint.1 | $SUDO tee "$MANDIR/man1/flint.1" >/dev/null
+    sed "s/VERSION/$FLINT_VERSION/g" data/flint.1 | $SUDO tee "$MANDIR/man1/flint.1" >/dev/null
     $SUDO chmod 644 "$MANDIR/man1/flint.1"
     ok "man page     ${D}$MANDIR/man1/flint.1${R}"
-    $SUDO install -m 644 flint.png "$ICON"
-    $SUDO install -m 644 flint.desktop "$SHAREDIR/applications/flint.desktop"
+    $SUDO install -m 644 data/flint.png "$ICON"
+    $SUDO install -m 644 data/flint.desktop "$SHAREDIR/applications/flint.desktop"
     $SUDO install -m 644 config.example "$SHAREDIR/flint/config.example"
     ok "icon, desktop entry, config.example"
 
     if command -v tic >/dev/null 2>&1; then
         if [ "$USER_INSTALL" = 1 ] || { [ -z "$SUDO" ] && [ "$(id -u)" != 0 ]; }; then
-            tic -sx -o "$HOME/.terminfo" flint.info >/dev/null 2>&1 && ok "terminfo     ${D}~/.terminfo${R}" || warn "tic failed"
+            tic -sx -o "$HOME/.terminfo" data/flint.info >/dev/null 2>&1 && ok "terminfo     ${D}~/.terminfo${R}" || warn "tic failed"
         else
-            $SUDO tic -sx flint.info >/dev/null 2>&1 && ok "terminfo     ${D}system${R}" || warn "tic failed"
+            $SUDO tic -sx data/flint.info >/dev/null 2>&1 && ok "terminfo     ${D}system${R}" || warn "tic failed"
         fi
     fi
 
@@ -514,7 +503,7 @@ setup_config() {
     out=$(mktemp_file)
     case $SRC_KIND in
         example)
-            cp "$SRC_DIR/config.example" "$out"
+            cp "$(example_file)" "$out"
             label="bundled example" ;;
         xresources)
             [ -f "$HOME/.Xresources" ] || die "~/.Xresources not found"
@@ -559,50 +548,134 @@ setup_config() {
     fi
 }
 
+movaside() {
+    [ -e "$1" ] || return 0
+    old=$1.old.$(date +%Y%m%d-%H%M%S)
+    mv "$1" "$old"
+    warn "kept the previous copy as $old"
+}
+
+fetch_source() {
+    if [ -n "$SRC_DIR" ]; then
+        ok "source       ${D}$SRC_DIR${R}"
+        return
+    fi
+    SRC_DIR=$REMOTE_DIR
+    mkdir -p "$(dirname "$SRC_DIR")" "$CACHE_DIR"
+
+    if [ "${FLINT_FETCH:-}" != tarball ] && command -v git >/dev/null 2>&1; then
+        if [ -d "$SRC_DIR/.git" ]; then
+            if spin "updating $SRC_DIR" git -C "$SRC_DIR" pull --ff-only -q; then
+                ok "updated      ${D}$SRC_DIR${R}"
+            else
+                warn "could not update $SRC_DIR (local changes?), building it as it is"
+            fi
+        else
+            movaside "$SRC_DIR"
+            spin "cloning $FLINT_REPO" git clone -q --depth 1 -b "$FLINT_REF" "$FLINT_REPO" "$SRC_DIR" ||
+                die "git clone of $FLINT_REPO failed (see $LOG)"
+            ok "cloned       ${D}$SRC_DIR${R}"
+        fi
+    else
+        tmp=$(mktemp -d "${TMPDIR:-/tmp}/flint-src.XXXXXX")
+        info "downloading ${B}$FLINT_REPO${R} ($FLINT_REF)"
+        fetch "$FLINT_REPO/archive/refs/heads/$FLINT_REF.tar.gz" "$tmp/src.tar.gz" || { rm -rf "$tmp"; die "download failed"; }
+        tar -xzf "$tmp/src.tar.gz" -C "$tmp" || { rm -rf "$tmp"; die "could not unpack the source"; }
+        top=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+        [ -n "$top" ] && [ -f "$top/build.zig" ] || { rm -rf "$tmp"; die "the download does not look like flint"; }
+        movaside "$SRC_DIR"
+        mv "$top" "$SRC_DIR"
+        rm -rf "$tmp"
+        ok "downloaded   ${D}$SRC_DIR${R}"
+    fi
+    [ -f "$SRC_DIR/build.zig" ] || die "no flint source in $SRC_DIR"
+}
+
+example_file() {
+    if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/config.example" ]; then
+        printf '%s' "$SRC_DIR/config.example"
+    elif [ -f "$SHAREDIR/flint/config.example" ]; then
+        printf '%s' "$SHAREDIR/flint/config.example"
+    else
+        fetch_source >&2
+        printf '%s' "$SRC_DIR/config.example"
+    fi
+}
+
 summary() {
     printf '\n%s%s  ✨ flint is installed%s\n\n' "$B" "$GRN" "$R"
     printf '    run            %sflint%s\n' "$B" "$R"
     printf '    config         %s\n' "$CONFIG_FILE"
     printf '    reload config  %skill -USR1 $(pidof flint)%s\n' "$B" "$R"
-    printf '    keybindings    %s/src/config.zig %s(rebuild with ./install.sh)%s\n' "$SRC_DIR" "$D" "$R"
+    printf '    keybindings    %s/src/config.zig %s(rebuild: sh %s/install.sh)%s\n' "$SRC_DIR" "$D" "$SRC_DIR" "$R"
     printf '    show an image  %schafa pic.png%s  or  %simg2sixel pic.png%s\n' "$B" "$R" "$B" "$R"
     printf '    backend        %sFLINT_BACKEND=x11%s or %swayland%s (default: Wayland when available)\n' "$B" "$R" "$B" "$R"
-    printf '    uninstall      %s./install.sh --uninstall%s\n\n' "$B" "$R"
+    printf '    uninstall      %ssh %s/install.sh --uninstall%s\n\n' "$B" "$SRC_DIR" "$R"
 }
 
-[ -f "$SRC_DIR/build.zig" ] || die "run this from the flint source directory"
-if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then
-    warn "you ran this with sudo; the config would end up in /root and the build would be owned by root"
-    warn "run it as your normal user, it asks for sudo only when installing"
-    confirm "Continue anyway?" n || exit 1
-fi
+main() {
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --prefix) [ $# -ge 2 ] || die "--prefix needs a directory"; PREFIX=$2; shift ;;
+            --prefix=*) PREFIX=${1#*=} ;;
+            --user) USER_INSTALL=1; PREFIX=$HOME/.local ;;
+            --no-wayland) WAYLAND=0 ;;
+            --zig) [ $# -ge 2 ] || die "--zig needs a path"; ZIG=$2; shift ;;
+            --zig=*) ZIG=${1#*=} ;;
+            --config) [ $# -ge 2 ] || die "--config needs a value"; CONFIG_MODE=$2; shift ;;
+            --config=*) CONFIG_MODE=${1#*=} ;;
+            --config-only) ACTION=config ;;
+            -y|--yes) ASSUME_YES=1 ;;
+            --uninstall) ACTION=uninstall ;;
+            -h|--help) usage; exit 0 ;;
+            *) usage >&2; die "unknown option: $1" ;;
+        esac
+        shift
+    done
 
-banner
-case $ACTION in
-    uninstall)
-        STEPS=1
-        step "Uninstalling flint from $PREFIX"
-        uninstall
-        printf '\n'
-        ;;
-    config)
-        STEPS=1
-        step "Config file"
-        setup_config
-        printf '\n'
-        ;;
-    install)
-        STEPS=5
-        step "Checking for Zig"
-        find_zig
-        step "Checking libraries"
-        check_deps
-        step "Building"
-        build
-        step "Installing to $PREFIX"
-        install_files
-        step "Config file"
-        setup_config
-        summary
-        ;;
-esac
+    BINDIR=$PREFIX/bin
+    MANDIR=$PREFIX/share/man
+    SHAREDIR=$PREFIX/share
+    ICON=$SHAREDIR/pixmaps/flint.png
+
+    if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then
+        warn "you ran this with sudo; the config would end up in /root and the build would be owned by root"
+        warn "run it as your normal user, it asks for sudo only when installing"
+        confirm "Continue anyway?" n || exit 1
+    fi
+
+    banner
+    case $ACTION in
+        uninstall)
+            STEPS=1
+            step "Uninstalling flint from $PREFIX"
+            uninstall
+            printf '\n'
+            ;;
+        config)
+            STEPS=1
+            step "Config file"
+            setup_config
+            printf '\n'
+            ;;
+        install)
+            STEPS=6
+            step "Getting the source"
+            mkdir -p "$CACHE_DIR"
+            fetch_source
+            step "Checking for Zig"
+            find_zig
+            step "Checking libraries"
+            check_deps
+            step "Building"
+            build
+            step "Installing to $PREFIX"
+            install_files
+            step "Config file"
+            setup_config
+            summary
+            ;;
+    esac
+}
+
+main "$@"

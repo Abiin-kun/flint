@@ -28,20 +28,11 @@ const timediff = flint.timediff;
 
 const MODE_VISIBLE = be.MODE_VISIBLE;
 const MODE_FOCUSED = be.MODE_FOCUSED;
-const MODE_APPKEYPAD = be.MODE_APPKEYPAD;
-const MODE_MOUSEBTN = be.MODE_MOUSEBTN;
-const MODE_MOUSEMOTION = be.MODE_MOUSEMOTION;
 const MODE_REVERSE = be.MODE_REVERSE;
 const MODE_KBDLOCK = be.MODE_KBDLOCK;
 const MODE_HIDE = be.MODE_HIDE;
-const MODE_APPCURSOR = be.MODE_APPCURSOR;
-const MODE_MOUSESGR = be.MODE_MOUSESGR;
-const MODE_8BIT = be.MODE_8BIT;
 const MODE_BLINK = be.MODE_BLINK;
-const MODE_FBLINK = be.MODE_FBLINK;
 const MODE_FOCUS = be.MODE_FOCUS;
-const MODE_MOUSEX10 = be.MODE_MOUSEX10;
-const MODE_MOUSEMANY = be.MODE_MOUSEMANY;
 const MODE_BRCKTPASTE = be.MODE_BRCKTPASTE;
 const MODE_NUMLOCK = be.MODE_NUMLOCK;
 const MODE_MOUSE = be.MODE_MOUSE;
@@ -393,10 +384,6 @@ fn selnotify(e: *c.XEvent) void {
 
 pub fn xclipcopy() void {
     clipcopy(&Arg{ .i = 0 });
-}
-
-fn selclear_(_: *c.XEvent) void {
-    flint.selclear();
 }
 
 fn selrequest(e: *c.XEvent) void {

@@ -11,14 +11,30 @@ A small, fast terminal emulator for Wayland and X11, written in Zig.
 
 ## Install
 
+One line, with curl or wget:
+
 ```sh
-./install.sh            # checks deps, gets Zig if needed, builds, installs, sets up your config
-./install.sh --user     # same, but into ~/.local (no root needed)
-./install.sh --help     # all options: --config ~/.Xresources, -y, --uninstall, ...
+curl -fsSL https://raw.githubusercontent.com/Abiin-kun/flint/main/install.sh | sh
+wget -qO- https://raw.githubusercontent.com/Abiin-kun/flint/main/install.sh | sh
 ```
 
-The installer offers to fetch Zig 0.17 and to install missing libraries for
-Void, Debian/Ubuntu, Arch, Fedora, openSUSE and Alpine.
+Pass options after `sh -s --`, for example a no-root install into `~/.local`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Abiin-kun/flint/main/install.sh | sh -s -- --user
+```
+
+The installer downloads the source to `~/.local/share/flint/src`, offers to fetch
+Zig 0.17 and to install missing libraries (Void, Debian/Ubuntu, Arch, Fedora,
+openSUSE, Alpine), builds, installs and helps you create a config from your
+`.Xresources`. Running it again updates and rebuilds.
+
+From a clone:
+
+```sh
+git clone https://github.com/Abiin-kun/flint && cd flint
+./install.sh            # or ./install.sh --help for all options
+```
 
 Manual build: you need **Zig 0.17** and the development packages for x11,
 xrender, xft, fontconfig, freetype2, harfbuzz, gd and zlib, plus wayland-client,
@@ -110,8 +126,8 @@ kitty's OSC 99.
 
 ## Terminfo
 
-`TERM` is `flint-256color`; the entry lives in `flint.info` and is installed by
-`install.sh` (or `tic -sx flint.info`). If a program or remote host doesn't know
+`TERM` is `flint-256color`; the entry lives in `data/flint.info` and is installed by
+`install.sh` (or `tic -sx data/flint.info`). If a program or remote host doesn't know
 it, set `termname: st-256color` in your config.
 
 ## Credits

@@ -25,7 +25,6 @@ pub const ATTR_BOXDRAW: u16 = 1 << 11;
 pub const ATTR_LIGA: u16 = 1 << 12;
 pub const ATTR_BOLD_FAINT: u16 = ATTR_BOLD | ATTR_FAINT;
 
-pub const DRAW_NONE: i32 = 0;
 pub const DRAW_BG: i32 = 1 << 0;
 pub const DRAW_FG: i32 = 1 << 1;
 
@@ -160,12 +159,7 @@ const CURSOR_WRAPNEXT: u8 = 1;
 const CURSOR_ORIGIN: u8 = 2;
 
 const CS_GRAPHIC0: u8 = 0;
-const CS_GRAPHIC1: u8 = 1;
-const CS_UK: u8 = 2;
 const CS_USA: u8 = 3;
-const CS_MULTI: u8 = 4;
-const CS_GER: u8 = 5;
-const CS_FIN: u8 = 6;
 
 const ESC_START: u32 = 1;
 const ESC_CSI: u32 = 2;
@@ -2641,10 +2635,6 @@ pub fn kittyhasplacements(id: u32) bool {
         if (img.kid == id) return true;
     }
     return false;
-}
-
-pub fn cursorpos() struct { x: i32, y: i32 } {
-    return .{ .x = term.c.x, .y = term.c.y };
 }
 
 fn clearimages(y1: i32, y2: i32) void {

@@ -3,7 +3,6 @@ const c = @import("c");
 const flint = @import("flint.zig");
 const x = @import("backend.zig");
 
-const Arg = flint.Arg;
 const XK_ANY_MOD = x.XK_ANY_MOD;
 const XK_NO_MOD = x.XK_NO_MOD;
 const XK_SWITCH_MOD = x.XK_SWITCH_MOD;
@@ -32,8 +31,6 @@ pub var allowaltscreen = true;
 
 pub var minlatency: f64 = 8;
 pub var maxlatency: f64 = 33;
-
-pub var su_timeout: u32 = 200;
 
 pub var blinktimeout: u32 = 800;
 
