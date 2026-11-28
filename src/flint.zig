@@ -41,9 +41,113 @@ pub const SNAP_LINE: i32 = 2;
 pub const Glyph = extern struct {
     u: Rune = 0,
     mode: u16 = 0,
+    // codepoints that follow u in the same cell, see clusterrunes()
+    ext: u16 = 0,
     fg: u32 = 0,
     bg: u32 = 0,
 };
+
+comptime {
+    // ext lives in what used to be padding; cells must not grow.
+    std.debug.assert(@sizeOf(Glyph) == 16);
+}
+
+// Extra codepoints of cells holding more than one: combining marks, emoji
+// sequences (ZWJ, VS16, skin tones, flags). Each distinct sequence is
+// interned once; Glyph.ext is its index, 0 meaning a single codepoint.
+const CLUSTER_RUNES_MAX = 32;
+const CLUSTER_TABLE_SIZE = 1 << 17;
+
+const ClusterEntry = struct { off: u32, len: u8 };
+
+var cl_pool: [*]Rune = undefined;
+var cl_poollen: usize = 0;
+var cl_poolcap: usize = 0;
+var cl_entries: [*]ClusterEntry = undefined;
+var cl_count: usize = 1;
+var cl_cap: usize = 0;
+var cl_table: ?[*]u16 = null;
+
+pub fn clusterrunes(ext: u16) []const Rune {
+    if (ext == 0 or ext >= cl_count) return &.{};
+    const e = cl_entries[ext];
+    return cl_pool[e.off .. e.off + e.len];
+}
+
+// Returns the index of runes in the cluster table, adding it if needed,
+// or 0 once the table is full.
+fn clusterintern(runes: []const Rune) u16 {
+    if (runes.len == 0 or runes.len > CLUSTER_RUNES_MAX) return 0;
+    const table = cl_table orelse blk: {
+        const t = xmalloc(u16, CLUSTER_TABLE_SIZE);
+        @memset(t[0..CLUSTER_TABLE_SIZE], 0);
+        cl_table = t;
+        break :blk t;
+    };
+
+    var h: u32 = 2166136261;
+    for (runes) |r| {
+        h ^= r;
+        h *%= 16777619;
+    }
+    var i: usize = h & (CLUSTER_TABLE_SIZE - 1);
+    while (table[i] != 0) : (i = (i + 1) & (CLUSTER_TABLE_SIZE - 1)) {
+        if (std.mem.eql(Rune, clusterrunes(table[i]), runes)) return table[i];
+    }
+    if (cl_count > std.math.maxInt(u16)) return 0;
+
+    if (cl_poollen + runes.len > cl_poolcap) {
+        const old: ?[*]Rune = if (cl_poolcap == 0) null else cl_pool;
+        cl_poolcap = @max(cl_poolcap * 2, 1024, cl_poollen + runes.len);
+        cl_pool = xrealloc(Rune, old, cl_poolcap);
+    }
+    if (cl_count >= cl_cap) {
+        const old: ?[*]ClusterEntry = if (cl_cap == 0) null else cl_entries;
+        cl_cap = @max(cl_cap * 2, 256);
+        cl_entries = xrealloc(ClusterEntry, old, cl_cap);
+    }
+    @memcpy(cl_pool[cl_poollen .. cl_poollen + runes.len], runes);
+    cl_entries[cl_count] = .{ .off = @intCast(cl_poollen), .len = @intCast(runes.len) };
+    cl_poollen += runes.len;
+    const id: u16 = @intCast(cl_count);
+    cl_count += 1;
+    table[i] = id;
+    return id;
+}
+
+// Appends r to the codepoints of the cell at (x, y).
+fn clusteradd(x_: i32, y: i32, r: Rune) void {
+    const g = &term.line[idx(y)][idx(x_)];
+    const cur = clusterrunes(g.ext);
+    if (cur.len >= CLUSTER_RUNES_MAX) return;
+    var buf: [CLUSTER_RUNES_MAX]Rune = undefined;
+    @memcpy(buf[0..cur.len], cur);
+    buf[cur.len] = r;
+    const id = clusterintern(buf[0 .. cur.len + 1]);
+    if (id == 0) return;
+    g.ext = id;
+    term.dirty[idx(y)] = true;
+}
+
+// Whether a cell is drawn as an emoji, in a colour font: regional
+// indicators, the emoji blocks, and anything followed by VS16.
+pub fn wantscolor(g: Glyph) bool {
+    const u = g.u;
+    if (between(u, 0x1F1E6, 0x1F1FF) or between(u, 0x1F300, 0x1F64F) or
+        between(u, 0x1F680, 0x1F6FF) or between(u, 0x1F900, 0x1FAFF)) return true;
+    for (clusterrunes(g.ext)) |r| {
+        if (r == 0xFE0F) return true;
+    }
+    return false;
+}
+
+// Encodes every codepoint of a cell; out needs room for
+// (1 + CLUSTER_RUNES_MAX) * UTF_SIZ bytes.
+pub fn glyphutf8(g: Glyph, out: [*]u8) usize {
+    var n = utf8encode(g.u, out);
+    for (clusterrunes(g.ext)) |r| n += utf8encode(r, out + n);
+    return n;
+}
 
 pub const Line = [*]Glyph;
 
@@ -550,7 +654,11 @@ fn selsnap(px: *i32, py: *i32, direction: i32) void {
 pub fn getsel() ?[*:0]u8 {
     if (sel.ob.x == -1) return null;
 
-    const bufsize = idx((term.col + 1) * (sel.ne.y - sel.nb.y + 1) * UTF_SIZ);
+    var bufsize = idx((term.col + 1) * (sel.ne.y - sel.nb.y + 1) * UTF_SIZ);
+    var yy = sel.nb.y;
+    while (yy <= sel.ne.y) : (yy += 1) {
+        for (tline(yy)[0..idx(term.col)]) |g| bufsize += clusterrunes(g.ext).len * UTF_SIZ;
+    }
     const str = xmalloc(u8, bufsize + 1);
     var ptr: usize = 0;
 
@@ -578,7 +686,7 @@ pub fn getsel() ?[*:0]u8 {
 
         while (gp <= last) : (gp += 1) {
             if ((l[idx(gp)].mode & ATTR_WDUMMY) != 0) continue;
-            ptr += utf8encode(l[idx(gp)].u, str + ptr);
+            ptr += glyphutf8(l[idx(gp)], str + ptr);
         }
 
         const lastwrap = last >= 0 and (l[idx(last)].mode & ATTR_WRAP) != 0;
@@ -1289,16 +1397,19 @@ fn tsetchar(u_in: Rune, attr: *const Glyph, px: i32, py: i32) void {
     if ((l[xi].mode & ATTR_WIDE) != 0) {
         if (px + 1 < term.col) {
             l[xi + 1].u = ' ';
+            l[xi + 1].ext = 0;
             l[xi + 1].mode &= ~ATTR_WDUMMY;
         }
     } else if ((l[xi].mode & ATTR_WDUMMY) != 0 and px > 0) {
         l[xi - 1].u = ' ';
+        l[xi - 1].ext = 0;
         l[xi - 1].mode &= ~ATTR_WIDE;
     }
 
     term.dirty[idx(py)] = true;
     l[xi] = attr.*;
     l[xi].u = u;
+    l[xi].ext = 0;
 
     if (boxdraw.isboxdraw(u)) l[xi].mode |= ATTR_BOXDRAW;
 }
@@ -1327,6 +1438,7 @@ fn tclearregion(x1_in: i32, y1_in: i32, x2_in: i32, y2_in: i32) void {
             gp.bg = term.c.attr.bg;
             gp.mode = 0;
             gp.u = ' ';
+            gp.ext = 0;
         }
     }
 }
@@ -1950,7 +2062,7 @@ fn tprinter(s: []const u8) void {
 
 pub fn externalpipe(arg: *const Arg) void {
     var to: [2]c_int = undefined;
-    var buf: [UTF_SIZ]u8 = undefined;
+    var buf: [(1 + CLUSTER_RUNES_MAX) * UTF_SIZ]u8 = undefined;
 
     if (c.pipe(&to) == -1) return;
 
@@ -1983,7 +2095,7 @@ pub fn externalpipe(arg: *const Arg) void {
         if (lastpos == 0) continue;
         var i: i32 = 0;
         while (i <= lastpos) : (i += 1) {
-            if (xwrite(to[1], buf[0..utf8encode(bp[idx(i)].u, &buf)]) < 0) break;
+            if (xwrite(to[1], buf[0..glyphutf8(bp[idx(i)], &buf)]) < 0) break;
         }
         newline = (bp[idx(lastpos)].mode & ATTR_WRAP) != 0;
         if (newline) continue;
@@ -2031,13 +2143,13 @@ fn tdumpsel() void {
 }
 
 fn tdumpline(n: i32) void {
-    var buf: [UTF_SIZ]u8 = undefined;
+    var buf: [(1 + CLUSTER_RUNES_MAX) * UTF_SIZ]u8 = undefined;
     const bp = term.line[idx(n)];
     const end = @min(tlinelen(n), term.col) - 1;
     if (end != 0 or bp[0].u != ' ') {
         var i: i32 = 0;
         while (i <= end) : (i += 1)
-            tprinter(buf[0..utf8encode(bp[idx(i)].u, &buf)]);
+            tprinter(buf[0..glyphutf8(bp[idx(i)], &buf)]);
     }
     tprinter("\n");
 }
@@ -2293,10 +2405,12 @@ fn graphemewiden() void {
     const nx = idx(g.x + 1);
     if ((l[nx].mode & ATTR_WIDE) != 0 and g.x + 2 < term.col) {
         l[nx + 1].u = ' ';
+        l[nx + 1].ext = 0;
         l[nx + 1].mode &= ~ATTR_WDUMMY;
     }
     l[idx(g.x)].mode |= ATTR_WIDE;
     l[nx].u = 0;
+    l[nx].ext = 0;
     l[nx].mode = ATTR_WDUMMY;
     term.dirty[idx(g.y)] = true;
     g.wide = true;
@@ -2391,30 +2505,37 @@ fn tputc(u: Rune) void {
         term.esc = 0;
         return;
     }
-    // A cell holds one codepoint, so zero-width characters (combining marks,
-    // ZWJ, variation selectors) have nowhere to go. Writing one into the next
-    // cell left stray glyphs, and at the right margin it forced a pending
-    // wrap, pushing the cursor a line below where the application thinks it is.
-    // They are dropped, apart from their effect on emoji width.
+    // Zero-width characters (combining marks, ZWJ, variation selectors) join
+    // the cell of the character before them. Without one right before, they
+    // are dropped: printing them into the next cell would leave stray glyphs,
+    // and at the right margin force a pending wrap.
     if (width == 0) {
-        if (graphemeat()) switch (u) {
-            0xFE0F => graphemewiden(),
-            0x200D => grapheme.zwj = grapheme.wide,
-            else => {},
-        };
+        if (graphemeat()) {
+            clusteradd(grapheme.x, grapheme.y, u);
+            switch (u) {
+                0xFE0F => graphemewiden(),
+                0x200D => grapheme.zwj = grapheme.wide,
+                else => {},
+            }
+        }
         return;
     }
 
     if (graphemeat()) {
-        // The rest of a ZWJ sequence or a skin tone belongs to the emoji
-        // already on screen; only its first codepoint is drawn.
+        // The rest of a ZWJ sequence, a skin tone or the second half of a
+        // flag belongs to the emoji already on screen.
         if (grapheme.zwj) {
             grapheme.zwj = false;
+            clusteradd(grapheme.x, grapheme.y, u);
             return;
         }
-        if (grapheme.wide and between(u, 0x1F3FB, 0x1F3FF)) return;
+        if (grapheme.wide and between(u, 0x1F3FB, 0x1F3FF)) {
+            clusteradd(grapheme.x, grapheme.y, u);
+            return;
+        }
         if (grapheme.ri and isregional(u)) {
             grapheme.ri = false;
+            clusteradd(grapheme.x, grapheme.y, u);
             graphemewiden();
             return;
         }
@@ -2457,9 +2578,11 @@ fn tputc(u: Rune) void {
         if (term.c.x + 1 < term.col) {
             if (gp[1].mode == ATTR_WIDE and term.c.x + 2 < term.col) {
                 gp[2].u = ' ';
+                gp[2].ext = 0;
                 gp[2].mode &= ~ATTR_WDUMMY;
             }
             gp[1].u = 0;
+            gp[1].ext = 0;
             gp[1].mode = ATTR_WDUMMY;
         }
     }
@@ -2550,6 +2673,7 @@ pub fn tresize(col_in: i32, row: i32) void {
         while (j < col) : (j += 1) {
             h.*[idx(j)] = term.c.attr;
             h.*[idx(j)].u = ' ';
+            h.*[idx(j)].ext = 0;
         }
     }
 

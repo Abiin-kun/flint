@@ -6,7 +6,15 @@ const Glyph = flint.Glyph;
 
 const KEEP = std.math.maxInt(c.hb_codepoint_t);
 
-pub fn Shaper(comptime Font: type, comptime lockface: fn (Font) c.FT_Face, comptime unlockface: fn (Font) void) type {
+// addextra(specs, i, glyph, dx, dy) draws one more glyph in the cell of
+// specs[i], offset by (dx, dy) pixels: the combining marks of a cluster.
+pub fn Shaper(
+    comptime Font: type,
+    comptime lockface: fn (Font) c.FT_Face,
+    comptime unlockface: fn (Font) void,
+    comptime Spec: type,
+    comptime addextra: fn ([*]Spec, usize, c_uint, f64, f64) void,
+) type {
     return struct {
         const Match = struct {
             match: Font,
@@ -43,7 +51,7 @@ pub fn Shaper(comptime Font: type, comptime lockface: fn (Font) c.FT_Face, compt
             return font;
         }
 
-        pub fn transform(specs: anytype, glyphs: [*]Glyph, n: usize, x: i32, y: i32) void {
+        pub fn transform(specs: [*]Spec, glyphs: [*]Glyph, n: usize, x: i32, y: i32) void {
             if (n == 0) return;
 
             var start: usize = 0;
@@ -82,6 +90,11 @@ pub fn Shaper(comptime Font: type, comptime lockface: fn (Font) c.FT_Face, compt
             specidx = 0;
             for (0..n) |g| {
                 if ((glyphs[g].mode & flint.ATTR_WDUMMY) != 0) continue;
+                if (glyphs[g].ext != 0 and (glyphs[g].mode & flint.ATTR_BOXDRAW) == 0) {
+                    cluster(specs, specidx, glyphs[g]);
+                    specidx += 1;
+                    continue;
+                }
                 if ((glyphs[g].mode & flint.ATTR_BOXDRAW) != 0 or codepoints[g] == KEEP) {
                     specidx += 1;
                     continue;
@@ -90,6 +103,47 @@ pub fn Shaper(comptime Font: type, comptime lockface: fn (Font) c.FT_Face, compt
                     glyphs[g].mode |= flint.ATTR_LIGA;
                 specs[specidx].glyph = @intCast(codepoints[g]);
                 specidx += 1;
+            }
+        }
+
+        // Shapes a cell holding several codepoints on its own, in the font
+        // found for its first one: emoji sequences become the one glyph the
+        // font has for them, and combining marks are placed over their base.
+        fn cluster(specs: [*]Spec, specidx: usize, g: Glyph) void {
+            const extra = flint.clusterrunes(g.ext);
+            var runes: [64]c.hb_codepoint_t = undefined;
+            const n = @min(extra.len + 1, runes.len);
+            runes[0] = g.u;
+            for (1..n) |i| runes[i] = extra[i - 1];
+
+            const font = find(specs[specidx].font);
+            const buffer = c.hb_buffer_create();
+            defer c.hb_buffer_destroy(buffer);
+            c.hb_buffer_add_codepoints(buffer, &runes, @intCast(n), 0, @intCast(n));
+            c.hb_buffer_set_direction(buffer, c.HB_DIRECTION_LTR);
+            c.hb_buffer_guess_segment_properties(buffer);
+            c.hb_shape(font, buffer, null, 0);
+
+            var count: c_uint = 0;
+            const info = c.hb_buffer_get_glyph_infos(buffer, &count);
+            var pcount: c_uint = 0;
+            const pos = c.hb_buffer_get_glyph_positions(buffer, &pcount);
+            if (count == 0 or pcount < count) return;
+
+            if (info[0].codepoint != 0) specs[specidx].glyph = @intCast(info[0].codepoint);
+
+            // Only glyphs that take no room of their own are drawn on top;
+            // a sequence the font cannot join (an emoji it lacks) shows
+            // its first glyph instead of spilling into the next cells.
+            var pen: i32 = pos[0].x_advance;
+            for (1..count) |i| {
+                const p = pos[i];
+                if (p.x_advance == 0 and info[i].codepoint != 0) {
+                    const dx = @as(f64, @floatFromInt(pen + p.x_offset)) / 64.0;
+                    const dy = @as(f64, @floatFromInt(p.y_offset)) / 64.0;
+                    addextra(specs, specidx, info[i].codepoint, dx, dy);
+                }
+                pen += p.x_advance;
             }
         }
 

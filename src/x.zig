@@ -3,7 +3,38 @@ const c = @import("c");
 const build_options = @import("build_options");
 const flint = @import("flint.zig");
 const config = @import("config.zig");
-const hb = @import("hb.zig").Shaper([*c]c.XftFont, xftlock, xftunlock);
+const hb = @import("hb.zig").Shaper([*c]c.XftFont, xftlock, xftunlock, c.XftGlyphFontSpec, addextra);
+
+// Glyphs drawn on top of a cell (combining marks), for the specs that the
+// last xmakeglyphfontspecs() call filled.
+const ExtraSpec = struct { idx: usize, spec: c.XftGlyphFontSpec };
+var extras: ?[*]ExtraSpec = null;
+var extralen: usize = 0;
+var extracap: usize = 0;
+var extraowner: usize = 0;
+
+fn addextra(specs: [*]c.XftGlyphFontSpec, i: usize, glyph: c_uint, dx: f64, dy: f64) void {
+    if (extralen >= extracap) {
+        extracap = @max(extracap * 2, 16);
+        extras = flint.xrealloc(ExtraSpec, extras, extracap);
+    }
+    var spec = specs[i];
+    spec.glyph = glyph;
+    spec.x = @intCast(@as(i32, spec.x) + @as(i32, @intFromFloat(@round(dx))));
+    spec.y = @intCast(@as(i32, spec.y) - @as(i32, @intFromFloat(@round(dy))));
+    extras.?[extralen] = .{ .idx = i, .spec = spec };
+    extralen += 1;
+}
+
+fn drawextras(specs: [*]const c.XftGlyphFontSpec, len: i32, fg: *c.XftColor) void {
+    const at = @intFromPtr(specs);
+    if (extralen == 0 or at < extraowner) return;
+    const first = (at - extraowner) / @sizeOf(c.XftGlyphFontSpec);
+    for (extras.?[0..extralen]) |*e| {
+        if (e.idx >= first and e.idx < first + idx(len))
+            c.XftDrawGlyphFontSpec(xw.draw, fg, &e.spec, 1);
+    }
+}
 
 fn xftlock(f: [*c]c.XftFont) c.FT_Face {
     return c.XftLockFace(f);
@@ -159,6 +190,7 @@ const FRC_NORMAL = 0;
 const FRC_ITALIC = 1;
 const FRC_BOLD = 2;
 const FRC_ITALICBOLD = 3;
+const FRC_COLOR = 4;
 
 const Fontcache = struct {
     font: [*c]c.XftFont,
@@ -1018,7 +1050,94 @@ fn xinit(cols: c_uint, rows: c_uint) void {
     if (xsel.xtarget == c.None) xsel.xtarget = c.XA_STRING;
 }
 
+// Whether Xft can actually draw glyph gi of f. Fonts whose glyphs are SVG
+// documents (like EmojiOne Color) report the character but draw nothing.
+fn drawable(f: [*c]c.XftFont, gi: c.FT_UInt) bool {
+    var ext: c.XGlyphInfo = undefined;
+    var g = gi;
+    c.XftGlyphExtents(xw.dpy, f, &g, 1, &ext);
+    return ext.width > 0 and ext.height > 0;
+}
+
+fn addfrc(f: [*c]c.XftFont, flags: i32, rune: Rune) usize {
+    if (frclen >= frccap) {
+        frccap += 16;
+        frc = flint.xrealloc(Fontcache, frc, frccap);
+    }
+    frc.?[frclen] = .{ .font = f, .flags = flags, .unicodep = rune };
+    frclen += 1;
+    return frclen - 1;
+}
+
+// Finds a font for rune that none of the cached ones has, adds it to the
+// cache and returns its index there.
+fn xfallback(font: *Font, flags: i32, color: bool, rune: Rune, fcres: *c.FcResult) usize {
+    const fcpattern = c.FcPatternDuplicate(font.pattern);
+    defer c.FcPatternDestroy(fcpattern);
+    const fccharset = c.FcCharSetCreate();
+    defer c.FcCharSetDestroy(fccharset);
+
+    _ = c.FcCharSetAddChar(fccharset, rune);
+    _ = c.FcPatternAddCharSet(fcpattern, c.FC_CHARSET, fccharset);
+    _ = c.FcPatternAddBool(fcpattern, c.FC_SCALABLE, 1);
+    if (color) _ = c.FcPatternAddBool(fcpattern, c.FC_COLOR, 1);
+    _ = c.FcConfigSubstitute(null, fcpattern, c.FcMatchPattern);
+    c.FcDefaultSubstitute(fcpattern);
+
+    // Best candidates first; take the first one that has the character and
+    // can draw it.
+    var size: f64 = 0;
+    _ = c.FcPatternGetDouble(font.match.*.pattern, c.FC_PIXEL_SIZE, 0, &size);
+    if (c.FcFontSort(null, fcpattern, 0, null, fcres)) |set| {
+        defer c.FcFontSetDestroy(set);
+        var tries: usize = 0;
+        for (set.*.fonts[0..@intCast(set.*.nfont)]) |cand| {
+            if (tries == 8) break;
+            var cs: ?*c.FcCharSet = null;
+            if (c.FcPatternGetCharSet(cand, c.FC_CHARSET, 0, &cs) != c.FcResultMatch or
+                c.FcCharSetHasChar(cs, rune) == 0) continue;
+            // Xft draws bitmap colour glyphs (Noto Color Emoji) but not
+            // vector ones: SVG fonts draw nothing and COLR fonts make the X
+            // server reject the glyph upload (BadLength), killing flint.
+            var colorfont: c.FcBool = 0;
+            var outline: c.FcBool = 1;
+            _ = c.FcPatternGetBool(cand, c.FC_COLOR, 0, &colorfont);
+            _ = c.FcPatternGetBool(cand, c.FC_OUTLINE, 0, &outline);
+            if (colorfont != 0 and outline != 0) continue;
+            tries += 1;
+
+            const fp = c.FcFontRenderPrepare(null, fcpattern, cand) orelse continue;
+            // Bitmap colour fonts (Noto Color Emoji) otherwise open at their
+            // native 109px: glyphs that large fail X requests with BadLength.
+            if (size > 0) {
+                _ = c.FcPatternDel(fp, c.FC_PIXEL_SIZE);
+                _ = c.FcPatternAddDouble(fp, c.FC_PIXEL_SIZE, size);
+            }
+            const xf = c.XftFontOpenPattern(xw.dpy, fp);
+            if (xf == null) {
+                c.FcPatternDestroy(fp);
+                continue;
+            }
+            const gi = c.XftCharIndex(xw.dpy, xf, rune);
+            if (gi != 0 and drawable(xf, gi)) return addfrc(xf, flags, rune);
+            c.XftFontClose(xw.dpy, xf);
+        }
+    }
+
+    // Nothing can draw it: cache the plain best match, so that the miss is
+    // remembered (its unicodep) and tofu is drawn.
+    if (font.set == null) font.set = c.FcFontSort(null, font.pattern, 1, null, fcres);
+    var fcsets = [_][*c]c.FcFontSet{font.set};
+    const fontpattern = c.FcFontSetMatch(null, &fcsets, 1, fcpattern, fcres);
+    const xf = c.XftFontOpenPattern(xw.dpy, fontpattern);
+    if (xf == null)
+        die("XftFontOpenPattern failed seeking fallback font: {s}\n", .{flint.strerr()});
+    return addfrc(xf, flags, rune);
+}
+
 fn xmakeglyphfontspecs(specs: [*]c.XftGlyphFontSpec, glyphs: [*]Glyph, len: i32, x: i32, y: i32) i32 {
+    extralen = 0;
+    extraowner = @intFromPtr(specs);
     const winx: f32 = @floatFromInt(config.borderpx + x * win.cw);
     const winy: f32 = @floatFromInt(config.borderpx + y * win.ch + flint.scrolloffset());
     var prevmode: u16 = std.math.maxInt(u16);
@@ -1054,10 +1173,14 @@ fn xmakeglyphfontspecs(specs: [*]c.XftGlyphFontSpec, glyphs: [*]Glyph, len: i32,
             yp = winy + @as(f32, @floatFromInt(font.ascent + win.cyo));
         }
 
-        var glyphidx: c.FT_UInt = undefined;
+        // Emoji need a colour font, which the text fonts are not asked for.
+        const color = flint.wantscolor(glyphs[i]);
+        const flags: i32 = frcflags | @as(i32, if (color) FRC_COLOR else 0);
+
+        var glyphidx: c.FT_UInt = 0;
         if ((mode & flint.ATTR_BOXDRAW) != 0) {
             glyphidx = boxdraw.boxdrawindex(&glyphs[i]);
-        } else {
+        } else if (!color) {
             glyphidx = c.XftCharIndex(xw.dpy, font.match, rune);
         }
         if (glyphidx != 0) {
@@ -1071,46 +1194,13 @@ fn xmakeglyphfontspecs(specs: [*]c.XftGlyphFontSpec, glyphs: [*]Glyph, len: i32,
         while (f < frclen) : (f += 1) {
             const fe = &frc.?[f];
             glyphidx = c.XftCharIndex(xw.dpy, fe.font, rune);
-            if (glyphidx != 0 and fe.flags == frcflags) break;
-            if (glyphidx == 0 and fe.flags == frcflags and fe.unicodep == rune) break;
+            if (glyphidx != 0 and fe.flags == flags) break;
+            if (glyphidx == 0 and fe.flags == flags and fe.unicodep == rune) break;
         }
 
         if (f >= frclen) {
-            if (font.set == null)
-                font.set = c.FcFontSort(null, font.pattern, 1, null, &fcres);
-            var fcsets = [_][*c]c.FcFontSet{font.set};
-
-            const fcpattern = c.FcPatternDuplicate(font.pattern);
-            const fccharset = c.FcCharSetCreate();
-
-            _ = c.FcCharSetAddChar(fccharset, rune);
-            _ = c.FcPatternAddCharSet(fcpattern, c.FC_CHARSET, fccharset);
-            _ = c.FcPatternAddBool(fcpattern, c.FC_SCALABLE, 1);
-
-            _ = c.FcConfigSubstitute(null, fcpattern, c.FcMatchPattern);
-            c.FcDefaultSubstitute(fcpattern);
-
-            const fontpattern = c.FcFontSetMatch(null, &fcsets, 1, fcpattern, &fcres);
-
-            if (frclen >= frccap) {
-                frccap += 16;
-                frc = flint.xrealloc(Fontcache, frc, frccap);
-            }
-
-            const cache = frc.?;
-            cache[frclen].font = c.XftFontOpenPattern(xw.dpy, fontpattern);
-            if (cache[frclen].font == null)
-                die("XftFontOpenPattern failed seeking fallback font: {s}\n", .{flint.strerr()});
-            cache[frclen].flags = frcflags;
-            cache[frclen].unicodep = rune;
-
-            glyphidx = c.XftCharIndex(xw.dpy, cache[frclen].font, rune);
-
-            f = frclen;
-            frclen += 1;
-
-            c.FcPatternDestroy(fcpattern);
-            c.FcCharSetDestroy(fccharset);
+            f = xfallback(font, flags, color, rune, &fcres);
+            glyphidx = c.XftCharIndex(xw.dpy, frc.?[f].font, rune);
         }
 
         specs[numspecs] = .{ .font = frc.?[f].font, .glyph = glyphidx, .x = @intFromFloat(xp), .y = @intFromFloat(yp) };
@@ -1237,6 +1327,7 @@ fn xdrawglyphfontspecs(specs: [*]const c.XftGlyphFontSpec, base_in: Glyph, len: 
         } else {
             damage.add(winy, winy + win.ch);
             c.XftDrawGlyphFontSpec(xw.draw, fg, specs, len);
+            drawextras(specs, len, fg);
         }
 
         if ((base.mode & flint.ATTR_UNDERLINE) != 0)

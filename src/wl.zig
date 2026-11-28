@@ -5,7 +5,7 @@ const config = @import("config.zig");
 const be = @import("backend.zig");
 const boxdraw = @import("boxdraw.zig");
 const conffile = @import("conffile.zig");
-const hb = @import("hb.zig").Shaper(*Font, fontface, fontunface);
+const hb = @import("hb.zig").Shaper(*Font, fontface, fontunface, Spec, addextra);
 
 const Glyph = flint.Glyph;
 const Line = flint.Line;
@@ -323,6 +323,7 @@ const FRC_NORMAL = 0;
 const FRC_ITALIC = 1;
 const FRC_BOLD = 2;
 const FRC_ITALICBOLD = 3;
+const FRC_COLOR = 4;
 
 const Fallback = struct {
     font: *Font,
@@ -350,6 +351,37 @@ const Spec = struct {
 };
 
 var specbuf: ?[*]Spec = null;
+
+// Glyphs drawn on top of a cell (combining marks), for the specs that the
+// last makeglyphfontspecs() call filled.
+const ExtraSpec = struct { idx: usize, spec: Spec };
+var extras: ?[*]ExtraSpec = null;
+var extralen: usize = 0;
+var extracap: usize = 0;
+var extraowner: usize = 0;
+
+fn addextra(specs: [*]Spec, i: usize, glyph: c_uint, dx: f64, dy: f64) void {
+    if (extralen >= extracap) {
+        extracap = @max(extracap * 2, 16);
+        extras = flint.xrealloc(ExtraSpec, extras, extracap);
+    }
+    var spec = specs[i];
+    spec.glyph = glyph;
+    spec.x += dx;
+    spec.y -= dy;
+    extras.?[extralen] = .{ .idx = i, .spec = spec };
+    extralen += 1;
+}
+
+fn drawextras(specs: [*]const Spec, len: usize, fg: *const Color) void {
+    const at = @intFromPtr(specs);
+    if (extralen == 0 or at < extraowner) return;
+    const first = (at - extraowner) / @sizeOf(Spec);
+    for (extras.?[0..extralen]) |*e| {
+        if (e.idx >= first and e.idx < first + len)
+            showglyphs(@ptrCast(&e.spec), 1, fg);
+    }
+}
 var cglyphs: ?[*]c.cairo_glyph_t = null;
 var speccap: usize = 0;
 
@@ -576,6 +608,8 @@ fn unloadfonts() void {
 }
 
 fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32) i32 {
+    extralen = 0;
+    extraowner = @intFromPtr(specs);
     const winx: f64 = @floatFromInt(config.borderpx + x * win.cw);
     const winy: f64 = @floatFromInt(config.borderpx + y * win.ch + flint.scrolloffset());
     var prevmode: u16 = std.math.maxInt(u16);
@@ -610,10 +644,14 @@ fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32
             yp = winy + @as(f64, @floatFromInt(font.ascent + win.cyo));
         }
 
+        // Emoji need a colour font, which the text fonts are not asked for.
+        const color = flint.wantscolor(glyphs[i]);
+        const flags: i32 = frcflags | @as(i32, if (color) FRC_COLOR else 0);
+
         var glyphidx: c_ulong = 0;
         if ((mode & flint.ATTR_BOXDRAW) != 0) {
             glyphidx = boxdraw.boxdrawindex(&glyphs[i]);
-        } else {
+        } else if (!color) {
             glyphidx = c.FT_Get_Char_Index(font.face, rune);
         }
         if (glyphidx != 0) {
@@ -627,8 +665,8 @@ fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32
         while (f < frclen) : (f += 1) {
             const fe = &frc.?[f];
             glyphidx = c.FT_Get_Char_Index(fe.font.face, rune);
-            if (glyphidx != 0 and fe.flags == frcflags) break;
-            if (glyphidx == 0 and fe.flags == frcflags and fe.unicodep == rune) break;
+            if (glyphidx != 0 and fe.flags == flags) break;
+            if (glyphidx == 0 and fe.flags == flags and fe.unicodep == rune) break;
         }
 
         if (f >= frclen) {
@@ -639,13 +677,14 @@ fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32
             _ = c.FcCharSetAddChar(fccharset, rune);
             _ = c.FcPatternAddCharSet(fcpattern, c.FC_CHARSET, fccharset);
             _ = c.FcPatternAddBool(fcpattern, c.FC_SCALABLE, 1);
+            if (color) _ = c.FcPatternAddBool(fcpattern, c.FC_COLOR, 1);
             _ = c.FcConfigSubstitute(null, fcpattern, c.FcMatchPattern);
             c.FcDefaultSubstitute(fcpattern);
             const fontpattern = c.FcFontSetMatch(null, &fcsets, 1, fcpattern, &fcres);
             c.FcPatternDestroy(fcpattern);
             c.FcCharSetDestroy(fccharset);
 
-            const added = if (fontpattern != null) addfallback(fontpattern, frcflags, rune) else null;
+            const added = if (fontpattern != null) addfallback(fontpattern, flags, rune) else null;
             if (fontpattern) |fp| c.FcPatternDestroy(fp);
             if (added) |a| {
                 f = a;
@@ -764,6 +803,7 @@ fn drawglyphfontspecs(specs: [*]const Spec, base_in: Glyph, len: i32, x: i32, y:
         } else {
             pending.add(winy, winy + win.ch);
             showglyphs(specs, idx(len), &fg);
+            drawextras(specs, idx(len), &fg);
         }
         if ((base.mode & flint.ATTR_UNDERLINE) != 0)
             fillrect(&fg, winx, winy + win.cyo + dfont.ascent + 1, width, 1);
