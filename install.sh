@@ -86,7 +86,7 @@ banner() {
     printf '\n'
     printf '%s   ███████╗██╗     ██╗███╗   ██╗████████╗%s\n' "$MAG" "$R"
     printf '%s   ██╔════╝██║     ██║████╗  ██║╚══██╔══╝%s   %sa simple terminal%s\n' "$MAG" "$R" "$B" "$R"
-    printf '%s   █████╗  ██║     ██║██╔██╗ ██║   ██║   %s   %szig · x11 + wayland · sixel + kitty images%s\n' "$BLU" "$R" "$D" "$R"
+    printf '%s   █████╗  ██║     ██║██╔██╗ ██║   ██║   %s\n' "$BLU" "$R"
     printf '%s   ██╔══╝  ██║     ██║██║╚██╗██║   ██║   %s   %sv%s%s\n' "$BLU" "$R" "$D" "$FLINT_VERSION" "$R"
     printf '%s   ██║     ███████╗██║██║ ╚████║   ██║   %s\n' "$CYN" "$R"
     printf '%s   ╚═╝     ╚══════╝╚═╝╚═╝  ╚═══╝   ╚═╝   %s\n' "$CYN" "$R"
