@@ -1407,7 +1407,7 @@ fn handlekeycode(keycode: u32) void {
                     n = @intCast(std.math.clamp(r, 0, buf.len - 1));
                     sym = c.xkb_compose_state_get_one_sym(cs);
                     c.xkb_compose_state_reset(cs);
-                    be.handlekey(sym, modmask(), buf[0..n], win.mode);
+                    be.handlekey(sym, c.XKB_KEY_NoSymbol, modmask(), buf[0..n], win.mode);
                     return;
                 },
                 c.XKB_COMPOSE_CANCELLED => {
@@ -1421,7 +1421,14 @@ fn handlekeycode(keycode: u32) void {
 
     const r = c.xkb_state_key_get_utf8(st, keycode, &buf, buf.len);
     n = @intCast(std.math.clamp(r, 0, buf.len - 1));
-    be.handlekey(sym, modmask(), buf[0..n], win.mode);
+    be.handlekey(sym, basesym(st, keycode), modmask(), buf[0..n], win.mode);
+}
+
+fn basesym(st: *c.struct_xkb_state, keycode: u32) c.KeySym {
+    const layout = c.xkb_state_key_get_layout(st, keycode);
+    var syms: [*c]const c.xkb_keysym_t = null;
+    if (c.xkb_keymap_key_get_syms_by_level(xkb_keymap, keycode, layout, 0, &syms) != 1) return c.XKB_KEY_NoSymbol;
+    return syms[0];
 }
 
 fn armrepeat(on: bool) void {

@@ -81,6 +81,10 @@ with your output and can sit above or below the text.
 wide CJK characters, real italics, and box-drawing characters that line up to the
 pixel no matter which font you use.
 
+**Every key combination.** The kitty keyboard protocol ("disambiguate escape codes")
+lets programs that ask for it tell `ctrl+shift+h` from `ctrl+h`, `ctrl+i` from `tab`
+and `ctrl+enter` from `enter`.
+
 **Notifications.** A long build or test run can ping your desktop when it finishes
 with a single escape sequence.
 

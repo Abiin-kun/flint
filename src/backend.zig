@@ -130,12 +130,102 @@ pub fn kmap(k: c.KeySym, state: u32, mode: u32) ?[]const u8 {
     return null;
 }
 
-pub fn handlekey(ksym: c.KeySym, state: u32, text_in: []const u8, mode: u32) void {
+/// Encodes a key for the "disambiguate escape codes" level of the kitty keyboard
+/// protocol. Returns null for keys that keep their legacy encoding.
+/// `base` is the key's symbol without any modifiers.
+fn kittykey(buf: []u8, ksym: c.KeySym, base: c.KeySym, state: u32) ?[]const u8 {
+    var mods: u32 = 0;
+    if ((state & c.ShiftMask) != 0) mods |= 1;
+    if ((state & c.Mod1Mask) != 0) mods |= 2;
+    if ((state & c.ControlMask) != 0) mods |= 4;
+    if ((state & c.Mod4Mask) != 0) mods |= 8;
+
+    var num: u32 = 1;
+    var final: u8 = 'u';
+    switch (ksym) {
+        c.XK_Escape => num = 27,
+        c.XK_Return, c.XK_Tab, c.XK_ISO_Left_Tab, c.XK_BackSpace => {
+            if (mods == 0) return null;
+            num = switch (ksym) {
+                c.XK_Return => 13,
+                c.XK_BackSpace => 127,
+                else => 9,
+            };
+        },
+        c.XK_Up, c.XK_Down, c.XK_Right, c.XK_Left => {
+            if (mods == 0) return null;
+            final = switch (ksym) {
+                c.XK_Up => 'A',
+                c.XK_Down => 'B',
+                c.XK_Right => 'C',
+                else => 'D',
+            };
+        },
+        c.XK_Home => final = 'H',
+        c.XK_End => final = 'F',
+        c.XK_Insert, c.XK_Delete, c.XK_Prior, c.XK_Next => {
+            final = '~';
+            num = switch (ksym) {
+                c.XK_Insert => 2,
+                c.XK_Delete => 3,
+                c.XK_Prior => 5,
+                else => 6,
+            };
+        },
+        c.XK_F1...c.XK_F12 => {
+            if (mods == 0) return null;
+            switch (ksym) {
+                c.XK_F1 => final = 'P',
+                c.XK_F2 => final = 'Q',
+                c.XK_F4 => final = 'S',
+                else => {
+                    // F3 is 13~ because CSI 1 ; mods R is a cursor position report.
+                    const codes = [_]u8{ 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24 };
+                    num = codes[@intCast(ksym - c.XK_F1)];
+                    final = '~';
+                },
+            }
+        },
+        c.XK_KP_Enter => num = 57414,
+        c.XK_KP_Left => num = 57417,
+        c.XK_KP_Right => num = 57418,
+        c.XK_KP_Up => num = 57419,
+        c.XK_KP_Down => num = 57420,
+        c.XK_KP_Prior => num = 57421,
+        c.XK_KP_Next => num = 57422,
+        c.XK_KP_Home => num = 57423,
+        c.XK_KP_End => num = 57424,
+        c.XK_KP_Insert => num = 57425,
+        c.XK_KP_Delete => num = 57426,
+        c.XK_KP_Begin => num = 57427,
+        else => {
+            // Plain and shifted keys stay text. So does anything typed with AltGr,
+            // and keys outside ASCII, so that ctrl+c works on non-Latin layouts.
+            if ((mods & ~@as(u32, 1)) == 0 or (state & c.Mod5Mask) != 0) return null;
+            if (base < 0x20 or base > 0x7e) return null;
+            num = std.ascii.toLower(@intCast(base));
+        },
+    }
+
+    if (mods != 0) return std.fmt.bufPrint(buf, "\x1b[{d};{d}{c}", .{ num, mods + 1, final }) catch unreachable;
+    if (num == 1) return std.fmt.bufPrint(buf, "\x1b[{c}", .{final}) catch unreachable;
+    return std.fmt.bufPrint(buf, "\x1b[{d}{c}", .{ num, final }) catch unreachable;
+}
+
+pub fn handlekey(ksym: c.KeySym, base: c.KeySym, state: u32, text_in: []const u8, mode: u32) void {
     if ((mode & MODE_KBDLOCK) != 0) return;
 
     for (&config.shortcuts) |*bp| {
         if (ksym == bp.keysym and match(bp.mod, state)) {
             bp.func(&bp.arg);
+            return;
+        }
+    }
+
+    if (flint.kittykeyflags() != 0) {
+        var kbuf: [32]u8 = undefined;
+        if (kittykey(&kbuf, ksym, base, state)) |s| {
+            flint.ttywrite(s, true);
             return;
         }
     }

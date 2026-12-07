@@ -1671,7 +1671,10 @@ fn kpress(ev: *c.XEvent) void {
     else
         @intCast(@max(0, c.XLookupString(e, &buf, buf.len, &ksym, null)));
 
-    be.handlekey(ksym, e.state, buf[0..len], win.mode);
+    // Text committed by an input method has keycode 0, which has no symbol.
+    const group: c_int = @intCast((e.state >> 13) & 3);
+    const base = c.XkbKeycodeToKeysym(xw.dpy, @intCast(e.keycode), group, 0);
+    be.handlekey(ksym, base, e.state, buf[0..len], win.mode);
 }
 
 pub fn xisfocused() bool {
