@@ -319,6 +319,40 @@ const Term = struct {
     icharset: i32 = 0,
     tabs: [*]bool = undefined,
     last_ximspot_update: c.struct_timespec = .{},
+    kittykeys: [2]KittyKeys = .{ .{}, .{} },
+};
+
+/// Kitty keyboard protocol flags; each screen has its own stack.
+const KittyKeys = struct {
+    const supported = 1; // disambiguate escape codes
+
+    stack: [16]u8 = @splat(0),
+    top: usize = 0,
+
+    fn push(k: *KittyKeys, flags: u32) void {
+        if (k.top + 1 == k.stack.len) {
+            std.mem.copyForwards(u8, k.stack[0 .. k.stack.len - 1], k.stack[1..]);
+        } else {
+            k.top += 1;
+        }
+        k.stack[k.top] = @intCast(flags & supported);
+    }
+
+    fn pop(k: *KittyKeys, n: u32) void {
+        if (n > k.top) k.* = .{} else k.top -= n;
+    }
+
+    fn set(k: *KittyKeys, flags: u32, how: u32) bool {
+        const f: u8 = @intCast(flags & supported);
+        const cur = &k.stack[k.top];
+        switch (how) {
+            1 => cur.* = f,
+            2 => cur.* |= f,
+            3 => cur.* &= ~f,
+            else => return false,
+        }
+        return true;
+    }
 };
 
 const CSIEscape = struct {
@@ -1015,6 +1049,7 @@ fn treset() void {
     term.mode = MODE_WRAP | MODE_UTF8;
     @memset(&term.trantbl, CS_USA);
     term.charset = 0;
+    term.kittykeys = .{ .{}, .{} };
 
     for (0..2) |_| {
         tmoveto(0, 0);
@@ -1029,6 +1064,35 @@ pub fn tnew(col: i32, row: i32) void {
     _ = c.clock_gettime(c.CLOCK_MONOTONIC, &term.last_ximspot_update);
     tresize(col, row);
     treset();
+}
+
+fn kittykeys() *KittyKeys {
+    return &term.kittykeys[if (isSet(MODE_ALTSCREEN)) 1 else 0];
+}
+
+pub fn kittykeyflags() u8 {
+    const k = kittykeys();
+    return k.stack[k.top];
+}
+
+/// CSI > flags u, CSI < count u and CSI = flags ; mode u
+fn kittykeyscsi() bool {
+    const e = &csiescseq;
+    if (e.len < 2 or e.buf[e.len - 1] != 'u') return false;
+    var args = [_]?u32{ null, null };
+    var it = std.mem.splitScalar(u8, e.buf[1 .. e.len - 1], ';');
+    var i: usize = 0;
+    while (it.next()) |s| : (i += 1) {
+        if (i == args.len) return false;
+        if (s.len > 0) args[i] = std.fmt.parseUnsigned(u32, s, 10) catch return false;
+    }
+    switch (e.buf[0]) {
+        '>' => kittykeys().push(args[0] orelse 0),
+        '<' => kittykeys().pop(@max(args[0] orelse 1, 1)),
+        '=' => return kittykeys().set(args[0] orelse 0, args[1] orelse 1),
+        else => return false,
+    }
+    return true;
 }
 
 pub fn tisaltscr() bool {
@@ -1819,6 +1883,7 @@ fn csihandleKnown() bool {
             tsetscroll(arg[0] - 1, arg[1] - 1);
             tmoveato(0, 0);
         },
+        '>', '<', '=' => return kittykeyscsi(),
         // CSI ? Pm s is XTSAVE and CSI ? u is the kitty keyboard query;
         // neither may touch the saved cursor.
         's' => {
@@ -1826,7 +1891,11 @@ fn csihandleKnown() bool {
             tcursor(CURSOR_SAVE);
         },
         'u' => {
-            if (e.priv) return false;
+            if (e.priv) {
+                var buf: [16]u8 = undefined;
+                ttywrite(std.fmt.bufPrint(&buf, "\x1b[?{d}u", .{kittykeyflags()}) catch unreachable, false);
+                return true;
+            }
             tcursor(CURSOR_LOAD);
         },
         't' => {
