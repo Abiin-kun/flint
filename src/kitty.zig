@@ -62,38 +62,51 @@ var payoverflow = false;
 var b64acc: u32 = 0;
 var b64bits: u5 = 0;
 
+pub fn reset() void {
+    for (store[0..nstore]) |s| c.free(s.pixels);
+    nstore = 0;
+    chunking = false;
+    c.free(payload);
+    payload = null;
+    paycap = 0;
+    payreset();
+}
+
+fn parseu32(v: []const u8) u32 {
+    return std.fmt.parseInt(u32, v, 10) catch 0;
+}
+
 fn parsecmd(ctrl: []const u8) Cmd {
     var cmd = Cmd{};
     var it = std.mem.splitScalar(u8, ctrl, ',');
     while (it.next()) |kv| {
         if (kv.len < 3 or kv[1] != '=') continue;
         const v = kv[2..];
-        const n: u32 = std.fmt.parseInt(u32, v, 10) catch 0;
         switch (kv[0]) {
             'a' => cmd.a = v[0],
             't' => cmd.t = v[0],
             'o' => cmd.o = v[0],
             'd' => cmd.d = v[0],
-            'q' => cmd.q = n,
-            'f' => cmd.f = n,
-            'm' => cmd.m = n,
-            's' => cmd.s = n,
-            'v' => cmd.v = n,
-            'S' => cmd.S = n,
-            'O' => cmd.O = n,
-            'i' => cmd.i = n,
-            'I' => cmd.I = n,
-            'p' => cmd.p = n,
-            'x' => cmd.x = n,
-            'y' => cmd.y = n,
-            'w' => cmd.w = n,
-            'h' => cmd.h = n,
-            'X' => cmd.X = n,
-            'Y' => cmd.Y = n,
-            'c' => cmd.c = n,
-            'r' => cmd.r = n,
-            'C' => cmd.C = n,
-            'U' => cmd.U = n,
+            'q' => cmd.q = parseu32(v),
+            'f' => cmd.f = parseu32(v),
+            'm' => cmd.m = parseu32(v),
+            's' => cmd.s = parseu32(v),
+            'v' => cmd.v = parseu32(v),
+            'S' => cmd.S = parseu32(v),
+            'O' => cmd.O = parseu32(v),
+            'i' => cmd.i = parseu32(v),
+            'I' => cmd.I = parseu32(v),
+            'p' => cmd.p = parseu32(v),
+            'x' => cmd.x = parseu32(v),
+            'y' => cmd.y = parseu32(v),
+            'w' => cmd.w = parseu32(v),
+            'h' => cmd.h = parseu32(v),
+            'X' => cmd.X = parseu32(v),
+            'Y' => cmd.Y = parseu32(v),
+            'c' => cmd.c = parseu32(v),
+            'r' => cmd.r = parseu32(v),
+            'C' => cmd.C = parseu32(v),
+            'U' => cmd.U = parseu32(v),
             'z' => cmd.z = std.fmt.parseInt(i32, v, 10) catch 0,
             else => {},
         }
@@ -101,16 +114,15 @@ fn parsecmd(ctrl: []const u8) Cmd {
     return cmd;
 }
 
-fn b64val(ch: u8) ?u32 {
-    return switch (ch) {
-        'A'...'Z' => ch - 'A',
-        'a'...'z' => ch - 'a' + 26,
-        '0'...'9' => ch - '0' + 52,
-        '+' => 62,
-        '/' => 63,
-        else => null,
-    };
-}
+const b64_lut: [256]u8 = blk: {
+    var t: [256]u8 = @splat(0xff);
+    for ('A'..'Z' + 1) |ch| t[ch] = @intCast(ch - 'A');
+    for ('a'..'z' + 1) |ch| t[ch] = @intCast(ch - 'a' + 26);
+    for ('0'..'9' + 1) |ch| t[ch] = @intCast(ch - '0' + 52);
+    t['+'] = 62;
+    t['/'] = 63;
+    break :blk t;
+};
 
 fn payreset() void {
     paylen = 0;
@@ -131,8 +143,26 @@ fn payappend(in: []const u8) void {
         payload = flint.xrealloc(u8, payload, paycap);
     }
     const out = payload.?;
-    for (in) |ch| {
-        const v = b64val(ch) orelse continue;
+    var i: usize = 0;
+    while (i < in.len) {
+        if (b64bits == 0 and i + 4 <= in.len) {
+            const v0 = b64_lut[in[i]];
+            const v1 = b64_lut[in[i + 1]];
+            const v2 = b64_lut[in[i + 2]];
+            const v3 = b64_lut[in[i + 3]];
+            if ((v0 | v1 | v2 | v3) < 64) {
+                const triple = (@as(u32, v0) << 18) | (@as(u32, v1) << 12) | (@as(u32, v2) << 6) | @as(u32, v3);
+                out[paylen] = @truncate(triple >> 16);
+                out[paylen + 1] = @truncate(triple >> 8);
+                out[paylen + 2] = @truncate(triple);
+                paylen += 3;
+                i += 4;
+                continue;
+            }
+        }
+        const v = b64_lut[in[i]];
+        i += 1;
+        if (v >= 64) continue;
         b64acc = (b64acc << 6) | v;
         b64bits += 6;
         if (b64bits >= 8) {
@@ -246,6 +276,17 @@ fn transmit(cmd: Cmd) void {
         return respond(cmd, id, null);
     }
 
+    // Anonymous one-shot transmit+place: client never receives an ID, so don't pin in store[]
+    if (cmd.a == 'T' and id == 0 and cmd.I == 0) {
+        defer c.free(img.pixels);
+        id = nextid;
+        nextid +%= 1;
+        if (nextid == 0) nextid = 0xF0000000;
+        img.id = id;
+        placeimg(&img, id, cmd) catch |e| return respond(cmd, id, e);
+        return;
+    }
+
     if (id == 0) {
         id = nextid;
         nextid +%= 1;
@@ -333,74 +374,102 @@ fn inflate(cmd: Cmd, data: []const u8) Err![]u8 {
         else => @max(data.len * 4, 4096),
     };
     if (cap == 0) return Err.EINVAL;
-    while (cap <= MAX_PAYLOAD) {
-        const out = flint.xmalloc(u8, cap);
-        var outlen: c.uLongf = cap;
-        const rc = c.uncompress(out, &outlen, data.ptr, data.len);
-        if (rc == c.Z_OK) return out[0..outlen];
-        c.free(out);
-        if (rc != c.Z_BUF_ERROR or cmd.f != 100) return Err.EINVAL;
-        cap *= 2;
+    if (cap > MAX_PAYLOAD) return Err.EFBIG;
+
+    var strm: c.z_stream = std.mem.zeroes(c.z_stream);
+    if (c.inflateInit(&strm) != c.Z_OK) return Err.ENOMEM;
+    defer _ = c.inflateEnd(&strm);
+
+    if (data.len > std.math.maxInt(c.uInt)) return Err.EFBIG;
+    strm.next_in = @constCast(data.ptr);
+    strm.avail_in = @intCast(data.len);
+
+    var out = flint.xmalloc(u8, cap);
+    errdefer c.free(out);
+    var outlen: usize = 0;
+
+    while (true) {
+        const avail = @min(cap - outlen, std.math.maxInt(c.uInt));
+        strm.next_out = out + outlen;
+        strm.avail_out = @intCast(avail);
+        const rc = c.inflate(&strm, c.Z_NO_FLUSH);
+        outlen = @intCast(strm.total_out);
+        if (rc == c.Z_STREAM_END) return out[0..outlen];
+        if (rc != c.Z_OK and rc != c.Z_BUF_ERROR) return Err.EINVAL;
+        if (strm.avail_out == 0) {
+            if (cmd.f != 100 or cap >= MAX_PAYLOAD) return Err.EFBIG;
+            cap = @min(cap * 2, MAX_PAYLOAD);
+            out = flint.xrealloc(u8, out, cap);
+        } else if (strm.avail_in == 0) {
+            return Err.ENODATA;
+        }
     }
-    return Err.EFBIG;
 }
 
-fn premul(r: u32, g: u32, b: u32, a: u32) u32 {
+inline fn div255(v: u32) u32 {
+    const t = v + 128;
+    return (t + (t >> 8)) >> 8;
+}
+
+inline fn premul(r: u32, g: u32, b: u32, a: u32) u32 {
     if (a == 0) return 0;
     if (a == 255) return 0xff000000 | r << 16 | g << 8 | b;
-    return a << 24 | ((r * a + 127) / 255) << 16 | ((g * a + 127) / 255) << 8 | ((b * a + 127) / 255);
+    return a << 24 | div255(r * a) << 16 | div255(g * a) << 8 | div255(b * a);
 }
 
 fn decode(cmd: Cmd, data: []const u8) Err!Stored {
     switch (cmd.f) {
-        24, 32 => {
+        24 => {
             const w = cmd.s;
             const h = cmd.v;
             if (w == 0 or h == 0) return Err.EINVAL;
             if (w > MAX_DIM or h > MAX_DIM) return Err.EFBIG;
-            const bpp: usize = if (cmd.f == 24) 3 else 4;
             const n = @as(usize, w) * h;
-            if (data.len < n * bpp) return Err.ENODATA;
+            if (data.len < n * 3) return Err.ENODATA;
             const px = flint.xmalloc(u32, n);
+            var src = data.ptr;
             for (0..n) |i| {
-                const p = data[i * bpp ..];
-                const a: u32 = if (bpp == 4) p[3] else 255;
-                px[i] = premul(p[0], p[1], p[2], a);
+                px[i] = 0xff000000 | (@as(u32, src[0]) << 16) | (@as(u32, src[1]) << 8) | @as(u32, src[2]);
+                src += 3;
+            }
+            return .{ .id = 0, .number = 0, .w = w, .h = h, .pixels = px, .serial = 0 };
+        },
+        32 => {
+            const w = cmd.s;
+            const h = cmd.v;
+            if (w == 0 or h == 0) return Err.EINVAL;
+            if (w > MAX_DIM or h > MAX_DIM) return Err.EFBIG;
+            const n = @as(usize, w) * h;
+            if (data.len < n * 4) return Err.ENODATA;
+            const px = flint.xmalloc(u32, n);
+            var src = data.ptr;
+            for (0..n) |i| {
+                px[i] = premul(src[0], src[1], src[2], src[3]);
+                src += 4;
             }
             return .{ .id = 0, .number = 0, .w = w, .h = h, .pixels = px, .serial = 0 };
         },
         100 => {
-            if (data.len > std.math.maxInt(c_int)) return Err.EFBIG;
-            const im = c.gdImageCreateFromPngPtr(@intCast(data.len), @constCast(data.ptr));
-            if (im == null) return Err.EINVAL;
-            defer c.gdImageDestroy(im);
-            const w: u32 = @intCast(im.*.sx);
-            const h: u32 = @intCast(im.*.sy);
+            var pim: c.png_image = std.mem.zeroes(c.png_image);
+            pim.version = c.PNG_IMAGE_VERSION;
+            if (c.png_image_begin_read_from_memory(&pim, data.ptr, data.len) == 0) return Err.EINVAL;
+            defer c.png_image_free(&pim);
+
+            const w: u32 = pim.width;
+            const h: u32 = pim.height;
             if (w == 0 or h == 0) return Err.EINVAL;
             if (w > MAX_DIM or h > MAX_DIM) return Err.EFBIG;
-            const px = flint.xmalloc(u32, @as(usize, w) * h);
-            for (0..h) |y| {
-                for (0..w) |xx| {
-                    const p = c.gdImageGetPixel(im, @intCast(xx), @intCast(y));
-                    var r: c_int = undefined;
-                    var g: c_int = undefined;
-                    var b: c_int = undefined;
-                    var a: c_int = undefined;
-                    if (im.*.trueColor != 0) {
-                        r = (p >> 16) & 0xff;
-                        g = (p >> 8) & 0xff;
-                        b = p & 0xff;
-                        a = (p >> 24) & 0x7f;
-                    } else {
-                        const pi: usize = @intCast(p);
-                        r = im.*.red[pi];
-                        g = im.*.green[pi];
-                        b = im.*.blue[pi];
-                        a = im.*.alpha[pi];
-                    }
-                    const alpha: u32 = @intCast(@divTrunc((127 - a) * 255 + 63, 127));
-                    px[y * w + xx] = premul(@intCast(r), @intCast(g), @intCast(b), alpha);
-                }
+            pim.format = c.PNG_FORMAT_RGBA;
+
+            const n = @as(usize, w) * h;
+            const px = flint.xmalloc(u32, n);
+            errdefer c.free(px);
+            if (c.png_image_finish_read(&pim, null, px, 0, null) == 0) return Err.EINVAL;
+
+            const bytes: [*]const u8 = @ptrCast(px);
+            for (0..n) |i| {
+                const off = i * 4;
+                px[i] = premul(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
             }
             return .{ .id = 0, .number = 0, .w = w, .h = h, .pixels = px, .serial = 0 };
         },
@@ -475,40 +544,53 @@ fn storeimage(img_in: Stored) void {
     nstore += 1;
 }
 
-fn sample(src: *const Stored, fx: f32, fy: f32) u32 {
-    const maxx: f32 = @floatFromInt(src.w - 1);
-    const maxy: f32 = @floatFromInt(src.h - 1);
-    const xx = std.math.clamp(fx, 0, maxx);
-    const yy = std.math.clamp(fy, 0, maxy);
-    const x0: u32 = @intFromFloat(@floor(xx));
-    const y0: u32 = @intFromFloat(@floor(yy));
-    const x1 = @min(x0 + 1, src.w - 1);
-    const y1 = @min(y0 + 1, src.h - 1);
-    const tx = xx - @as(f32, @floatFromInt(x0));
-    const ty = yy - @as(f32, @floatFromInt(y0));
-    const p00 = src.pixels[y0 * src.w + x0];
-    const p10 = src.pixels[y0 * src.w + x1];
-    const p01 = src.pixels[y1 * src.w + x0];
-    const p11 = src.pixels[y1 * src.w + x1];
-    var out: u32 = 0;
-    inline for (.{ 0, 8, 16, 24 }) |sh| {
-        const a: f32 = @floatFromInt((p00 >> sh) & 0xff);
-        const b: f32 = @floatFromInt((p10 >> sh) & 0xff);
-        const cc: f32 = @floatFromInt((p01 >> sh) & 0xff);
-        const d: f32 = @floatFromInt((p11 >> sh) & 0xff);
-        const top = a + (b - a) * tx;
-        const bot = cc + (d - cc) * tx;
-        const v: u32 = @intFromFloat(@round(top + (bot - top) * ty));
-        const vv: u32 = @min(v, 255);
-        out |= vv << sh;
+inline fn lerpPacked(p0: u32, p1: u32, w: u32) u32 {
+    const iw = 256 - w;
+    const rb = (((p0 & 0x00ff00ff) * iw + (p1 & 0x00ff00ff) * w + 0x00800080) >> 8) & 0x00ff00ff;
+    const ag = ((((p0 >> 8) & 0x00ff00ff) * iw + ((p1 >> 8) & 0x00ff00ff) * w + 0x00800080) & 0xff00ff00);
+    return rb | ag;
+}
+
+fn scaleBilinear(src: *const Stored, sx: u32, sy: u32, sw: u32, sh: u32, out: [*]u32, dw: u32, dh: u32) void {
+    const maxx: i64 = @as(i64, src.w - 1) << 16;
+    const maxy: i64 = @as(i64, src.h - 1) << 16;
+    const stepx: i64 = @divTrunc(@as(i64, sw) << 16, dw);
+    const stepy: i64 = @divTrunc(@as(i64, sh) << 16, dh);
+    const startx: i64 = (@as(i64, sx) << 16) + (stepx >> 1) - 32768;
+    const starty: i64 = (@as(i64, sy) << 16) + (stepy >> 1) - 32768;
+
+    var fy = starty;
+    for (0..dh) |y| {
+        const cy = std.math.clamp(fy, 0, maxy);
+        const y0: usize = @intCast(cy >> 16);
+        const y1: usize = @min(y0 + 1, src.h - 1);
+        const wy: u32 = @intCast((cy >> 8) & 0xff);
+        const row0 = src.pixels + y0 * src.w;
+        const row1 = src.pixels + y1 * src.w;
+        const dst = out + y * dw;
+
+        var fx = startx;
+        for (0..dw) |xx| {
+            const cx = std.math.clamp(fx, 0, maxx);
+            const x0: usize = @intCast(cx >> 16);
+            const x1: usize = @min(x0 + 1, src.w - 1);
+            const wx: u32 = @intCast((cx >> 8) & 0xff);
+            const top = lerpPacked(row0[x0], row0[x1], wx);
+            const bot = lerpPacked(row1[x0], row1[x1], wx);
+            dst[xx] = lerpPacked(top, bot, wy);
+            fx += stepx;
+        }
+        fy += stepy;
     }
-    return out;
 }
 
 fn place(id: u32, cmd: Cmd) Err!void {
     if (id == 0) return Err.ENOENT;
     const img = find(id) orelse return Err.ENOENT;
+    return placeimg(img, id, cmd);
+}
 
+fn placeimg(img: *const Stored, id: u32, cmd: Cmd) Err!void {
     const sx = @min(cmd.x, img.w - 1);
     const sy = @min(cmd.y, img.h - 1);
     const sw = if (cmd.w > 0) @min(cmd.w, img.w - sx) else img.w - sx;
@@ -532,6 +614,21 @@ fn place(id: u32, cmd: Cmd) Err!void {
     }
     if (dw > MAX_PLACE_DIM or dh > MAX_PLACE_DIM) return Err.EFBIG;
 
+    const opts: flint.Placement = .{
+        .kid = id,
+        .pid = cmd.p,
+        .z = cmd.z,
+        .xoff = @intCast(@min(cmd.X, cw - 1)),
+        .yoff = @intCast(@min(cmd.Y, ch - 1)),
+        .cursor = if (cmd.C == 1) .none else .right,
+    };
+
+    // Zero-copy fast path for 1:1 uncropped placement
+    if (dw == sw and dh == sh and sx == 0 and sy == 0 and sw == img.w and sh == img.h) {
+        if (!flint.placepixels(img.pixels, dw, dh, opts)) return Err.ENOMEM;
+        return;
+    }
+
     const out = flint.xmalloc(u32, @as(usize, dw) * dh);
     defer c.free(out);
     if (dw == sw and dh == sh) {
@@ -539,26 +636,10 @@ fn place(id: u32, cmd: Cmd) Err!void {
             @memcpy(out[y * dw ..][0..dw], img.pixels[(sy + y) * img.w + sx ..][0..dw]);
         }
     } else {
-        const scx = @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(dw));
-        const scy = @as(f32, @floatFromInt(sh)) / @as(f32, @floatFromInt(dh));
-        for (0..dh) |y| {
-            const fy = @as(f32, @floatFromInt(sy)) + (@as(f32, @floatFromInt(y)) + 0.5) * scy - 0.5;
-            for (0..dw) |xx| {
-                const fx = @as(f32, @floatFromInt(sx)) + (@as(f32, @floatFromInt(xx)) + 0.5) * scx - 0.5;
-                out[y * dw + xx] = sample(img, fx, fy);
-            }
-        }
+        scaleBilinear(img, sx, sy, sw, sh, out, dw, dh);
     }
 
-    const ok = flint.placepixels(out, dw, dh, .{
-        .kid = id,
-        .pid = cmd.p,
-        .z = cmd.z,
-        .xoff = @intCast(@min(cmd.X, cw - 1)),
-        .yoff = @intCast(@min(cmd.Y, ch - 1)),
-        .cursor = if (cmd.C == 1) .none else .right,
-    });
-    if (!ok) return Err.ENOMEM;
+    if (!flint.placepixels(out, dw, dh, opts)) return Err.ENOMEM;
 }
 
 fn delete(cmd: Cmd) void {
@@ -605,6 +686,15 @@ fn delete(cmd: Cmd) void {
         while (i > 0) {
             i -= 1;
             if (!flint.kittyhasplacements(store[i].id)) dropstored(i, false);
+        }
+        return;
+    }
+    if (what == 'r') {
+        var i = nstore;
+        while (i > 0) {
+            i -= 1;
+            const sid = store[i].id;
+            if (sid >= cmd.x and sid <= cmd.y and !flint.kittyhasplacements(sid)) dropstored(i, false);
         }
         return;
     }

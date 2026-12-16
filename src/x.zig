@@ -903,45 +903,33 @@ fn ximdestroy(_: c.XIM, _: c.XPointer, _: c.XPointer) callconv(.c) void {
 fn setIcon() void {
     var path_buf: [4096]u8 = undefined;
     const path = flint.fmtZ(&path_buf, "{s}", .{build_options.icon});
-    const file = c.fopen(path.ptr, "r") orelse return;
-    const icon_rgba = c.gdImageCreateFromPng(file);
-    _ = c.fclose(file);
-    if (icon_rgba == null) return;
-    defer c.gdImageDestroy(icon_rgba);
+    var pim: c.png_image = std.mem.zeroes(c.png_image);
+    pim.version = c.PNG_IMAGE_VERSION;
+    if (c.png_image_begin_read_from_file(&pim, path.ptr) == 0) return;
+    defer c.png_image_free(&pim);
 
-    const im = icon_rgba.*;
-    const width: usize = @intCast(im.sx);
-    const height: usize = @intCast(im.sy);
-    const icon_n = width * height + 2;
-    const icon_argb: [*]c_ulong = @ptrCast(@alignCast(c.calloc(icon_n, @sizeOf(c_ulong)) orelse return));
+    const width: usize = pim.width;
+    const height: usize = pim.height;
+    if (width == 0 or height == 0 or width > 1024 or height > 1024) return;
+    pim.format = c.PNG_FORMAT_RGBA;
+
+    const npix = width * height;
+    const rgba: [*]u8 = @ptrCast(c.malloc(npix * 4) orelse return);
+    defer c.free(rgba);
+    if (c.png_image_finish_read(&pim, null, rgba, 0, null) == 0) return;
+
+    const icon_n = npix + 2;
+    const icon_argb: [*]c_ulong = @ptrCast(@alignCast(c.malloc(icon_n * @sizeOf(c_ulong)) orelse return));
     defer c.free(icon_argb);
 
     icon_argb[0] = width;
     icon_argb[1] = height;
-    var i: usize = 2;
-    for (0..height) |py| {
-        for (0..width) |px| {
-            const p = c.gdImageGetPixel(icon_rgba, @intCast(px), @intCast(py));
-            var r: c_int = undefined;
-            var g: c_int = undefined;
-            var b: c_int = undefined;
-            var a: c_int = undefined;
-            if (im.trueColor != 0) {
-                r = (p & 0xFF0000) >> 16;
-                g = (p & 0x00FF00) >> 8;
-                b = p & 0x0000FF;
-                a = (p & 0x7F000000) >> 24;
-            } else {
-                r = im.red[idx(p)];
-                g = im.green[idx(p)];
-                b = im.blue[idx(p)];
-                a = im.alpha[idx(p)];
-            }
-            const alpha = 127 - a;
-            const a8: c_ulong = if (alpha == 127) 255 else @intCast(alpha * 2);
-            icon_argb[i] = a8 << 24 | @as(c_ulong, @intCast(r)) << 16 | @as(c_ulong, @intCast(g)) << 8 | @as(c_ulong, @intCast(b));
-            i += 1;
-        }
+    for (0..npix) |i| {
+        const off = i * 4;
+        icon_argb[i + 2] = (@as(c_ulong, rgba[off + 3]) << 24) |
+            (@as(c_ulong, rgba[off]) << 16) |
+            (@as(c_ulong, rgba[off + 1]) << 8) |
+            @as(c_ulong, rgba[off + 2]);
     }
     xw.netwmicon = internAtom("_NET_WM_ICON");
     _ = c.XChangeProperty(xw.dpy, xw.win, xw.netwmicon, c.XA_CARDINAL, 32, c.PropModeReplace, @ptrCast(icon_argb), @intCast(icon_n));
