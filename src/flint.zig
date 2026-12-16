@@ -56,7 +56,7 @@ comptime {
 // sequences (ZWJ, VS16, skin tones, flags). Each distinct sequence is
 // interned once; Glyph.ext is its index, 0 meaning a single codepoint.
 const CLUSTER_RUNES_MAX = 32;
-const CLUSTER_TABLE_SIZE = 1 << 17;
+const CLUSTER_TABLE_MAX = 1 << 17;
 
 const ClusterEntry = struct { off: u32, len: u8 };
 
@@ -67,6 +67,7 @@ var cl_entries: [*]ClusterEntry = undefined;
 var cl_count: usize = 1;
 var cl_cap: usize = 0;
 var cl_table: ?[*]u16 = null;
+var cl_tablecap: usize = 0;
 
 pub fn clusterrunes(ext: u16) []const Rune {
     if (ext == 0 or ext >= cl_count) return &.{};
@@ -74,24 +75,46 @@ pub fn clusterrunes(ext: u16) []const Rune {
     return cl_pool[e.off .. e.off + e.len];
 }
 
-// Returns the index of runes in the cluster table, adding it if needed,
-// or 0 once the table is full.
-fn clusterintern(runes: []const Rune) u16 {
-    if (runes.len == 0 or runes.len > CLUSTER_RUNES_MAX) return 0;
-    const table = cl_table orelse blk: {
-        const t = xmalloc(u16, CLUSTER_TABLE_SIZE);
-        @memset(t[0..CLUSTER_TABLE_SIZE], 0);
-        cl_table = t;
-        break :blk t;
-    };
-
+fn clusterhash(runes: []const Rune) u32 {
     var h: u32 = 2166136261;
     for (runes) |r| {
         h ^= r;
         h *%= 16777619;
     }
-    var i: usize = h & (CLUSTER_TABLE_SIZE - 1);
-    while (table[i] != 0) : (i = (i + 1) & (CLUSTER_TABLE_SIZE - 1)) {
+    return h;
+}
+
+fn clustergrow() void {
+    const newcap: usize = if (cl_tablecap == 0) 256 else @min(cl_tablecap * 2, CLUSTER_TABLE_MAX);
+    const t = xmalloc(u16, newcap);
+    @memset(t[0..newcap], 0);
+    const mask = newcap - 1;
+    if (cl_table) |old| {
+        for (old[0..cl_tablecap]) |id| {
+            if (id == 0) continue;
+            var slot: usize = clusterhash(clusterrunes(id)) & mask;
+            while (t[slot] != 0) slot = (slot + 1) & mask;
+            t[slot] = id;
+        }
+        c.free(old);
+    }
+    cl_table = t;
+    cl_tablecap = newcap;
+}
+
+// Returns the index of runes in the cluster table, adding it if needed,
+// or 0 once the table is full.
+fn clusterintern(runes: []const Rune) u16 {
+    if (runes.len == 0 or runes.len > CLUSTER_RUNES_MAX) return 0;
+    if (cl_table == null or (cl_count * 2 >= cl_tablecap and cl_tablecap < CLUSTER_TABLE_MAX)) {
+        clustergrow();
+    }
+    const table = cl_table.?;
+    const mask = cl_tablecap - 1;
+
+    const h = clusterhash(runes);
+    var i: usize = h & mask;
+    while (table[i] != 0) : (i = (i + 1) & mask) {
         if (std.mem.eql(Rune, clusterrunes(table[i]), runes)) return table[i];
     }
     if (cl_count > std.math.maxInt(u16)) return 0;
@@ -303,7 +326,8 @@ const Term = struct {
     maxcol: i32 = 0,
     line: [*]Line = undefined,
     alt: [*]Line = undefined,
-    hist: [HISTSIZE]Line = undefined,
+    hist: [HISTSIZE]?Line = @splat(null),
+    blank_hist: ?Line = null,
     histi: i32 = 0,
     scr: i32 = 0,
     dirty: [*]bool = undefined,
@@ -319,6 +343,9 @@ const Term = struct {
     icharset: i32 = 0,
     tabs: [*]bool = undefined,
     last_ximspot_update: c.struct_timespec = .{},
+    last_xim_x: i32 = -1,
+    last_xim_y: i32 = -1,
+    has_blink: bool = false,
     kittykeys: [2]KittyKeys = .{ .{}, .{} },
 };
 
@@ -415,13 +442,13 @@ inline fn isprint(ch: u8) bool {
 
 fn tline(y: i32) Line {
     if (y < term.scr)
-        return term.hist[idx(@mod(y + term.histi - term.scr + HISTSIZE + 1, HISTSIZE))];
+        return term.hist[idx(@mod(y + term.histi - term.scr + HISTSIZE + 1, HISTSIZE))] orelse term.blank_hist.?;
     return term.line[idx(y - term.scr)];
 }
 
 fn tlineHist(y: i32) Line {
     if (y <= HISTSIZE - term.row + 2 and y < HISTSIZE)
-        return term.hist[idx(y)];
+        return term.hist[idx(y)] orelse term.blank_hist.?;
     return term.line[idx(limit(y - HISTSIZE + term.row - 3, 0, term.row - 1))];
 }
 
@@ -436,8 +463,15 @@ fn xwrite(fd: c_int, s: []const u8) isize {
 }
 
 fn utf8decode(s: []const u8, u: *Rune) usize {
+    if (s.len == 0) {
+        u.* = UTF_INVALID;
+        return 0;
+    }
+    if (s[0] < 0x80) {
+        u.* = s[0];
+        return 1;
+    }
     u.* = UTF_INVALID;
-    if (s.len == 0) return 0;
     var len: usize = 0;
     var udecoded = utf8decodebyte(s[0], &len);
     if (!between(len, 1, UTF_SIZ)) return 1;
@@ -745,21 +779,30 @@ fn setSignal(sig: c_int, handler: c.__sighandler_t) c.__sighandler_t {
 }
 
 fn execsh(cmd: [*:0]const u8, args: ?[*:null]?[*:0]u8) noreturn {
-    c.__errno_location().* = 0;
-    const pw = c.getpwuid(c.getuid());
-    if (pw == null) {
-        if (errno() != 0)
-            die("getpwuid: {s}\n", .{strerr()})
-        else
-            die("who are you?\n", .{});
+    const env_sh = c.getenv("SHELL");
+    const env_home = c.getenv("HOME");
+    const env_user = c.getenv("USER");
+    const env_logname = c.getenv("LOGNAME");
+
+    var pw_name: ?[*:0]const u8 = env_user orelse env_logname;
+    var pw_dir: ?[*:0]const u8 = env_home;
+    var pw_shell: ?[*:0]const u8 = env_sh;
+
+    if (pw_name == null or pw_dir == null or pw_shell == null) {
+        c.__errno_location().* = 0;
+        const pw = c.getpwuid(c.getuid());
+        if (pw == null) {
+            if (errno() != 0)
+                die("getpwuid: {s}\n", .{strerr()})
+            else
+                die("who are you?\n", .{});
+        }
+        if (pw_name == null) pw_name = pw.*.pw_name;
+        if (pw_dir == null) pw_dir = pw.*.pw_dir;
+        if (pw_shell == null and pw.*.pw_shell[0] != 0) pw_shell = pw.*.pw_shell;
     }
 
-    const sh: [*:0]const u8 = if (c.getenv("SHELL")) |s|
-        s
-    else if (pw.*.pw_shell[0] != 0)
-        pw.*.pw_shell
-    else
-        cmd;
+    const sh: [*:0]const u8 = pw_shell orelse cmd;
 
     const prog: [*:0]const u8 = if (args) |a|
         a[0].?
@@ -774,10 +817,10 @@ fn execsh(cmd: [*:0]const u8, args: ?[*:null]?[*:0]u8) noreturn {
     _ = c.unsetenv("COLUMNS");
     _ = c.unsetenv("LINES");
     _ = c.unsetenv("TERMCAP");
-    _ = c.setenv("LOGNAME", pw.*.pw_name, 1);
-    _ = c.setenv("USER", pw.*.pw_name, 1);
+    _ = c.setenv("LOGNAME", env_logname orelse pw_name.?, 1);
+    _ = c.setenv("USER", env_user orelse pw_name.?, 1);
     _ = c.setenv("SHELL", sh, 1);
-    _ = c.setenv("HOME", pw.*.pw_dir, 1);
+    _ = c.setenv("HOME", pw_dir.?, 1);
     _ = c.setenv("TERM", config.termname, 1);
 
     _ = setSignal(c.SIGCHLD, c.SIG_DFL);
@@ -877,7 +920,7 @@ pub fn ttynew(line: ?[*:0]const u8, cmd: [*:0]const u8, out: ?[*:0]const u8, arg
     return cmdfd;
 }
 
-var ttybuf: [c.BUFSIZ]u8 = undefined;
+var ttybuf: [65536]u8 = undefined;
 var ttybuflen: usize = 0;
 
 pub fn ttyread() usize {
@@ -984,21 +1027,22 @@ pub fn ttyhangup() void {
 }
 
 pub fn tattrset(attr: u16) bool {
+    if (attr == ATTR_BLINK and !term.has_blink) return false;
     var i: i32 = 0;
-    while (i < term.row - 1) : (i += 1) {
+    while (i < term.row) : (i += 1) {
         var j: i32 = 0;
-        while (j < term.col - 1) : (j += 1) {
+        while (j < term.col) : (j += 1) {
             if ((term.line[idx(i)][idx(j)].mode & attr) != 0) return true;
         }
     }
+    if (attr == ATTR_BLINK) term.has_blink = false;
     return false;
 }
 
 fn tsetdirt(top_in: i32, bot_in: i32) void {
     const top = limit(top_in, 0, term.row - 1);
     const bot = limit(bot_in, 0, term.row - 1);
-    var i = top;
-    while (i <= bot) : (i += 1) term.dirty[idx(i)] = true;
+    if (top <= bot) @memset(term.dirty[idx(top) .. idx(bot) + 1], true);
 }
 
 pub fn tsetdirtattr(attr: u16) void {
@@ -1049,6 +1093,7 @@ fn treset() void {
     term.mode = MODE_WRAP | MODE_UTF8;
     @memset(&term.trantbl, CS_USA);
     term.charset = 0;
+    term.has_blink = false;
     term.kittykeys = .{ .{}, .{} };
 
     for (0..2) |_| {
@@ -1254,20 +1299,39 @@ fn swapLines(a: *Line, b: *Line) void {
     b.* = tmp;
 }
 
+fn swapHistLine(h: *?Line, l: *Line) void {
+    if (h.*) |hl| {
+        h.* = l.*;
+        l.* = hl;
+    } else {
+        h.* = l.*;
+        l.* = xmalloc(Glyph, idx(term.maxcol));
+    }
+}
+
 fn tscrolldown(orig: i32, n_in: i32, copyhist: bool) void {
     const n = limit(n_in, 0, term.bot - orig + 1);
+    if (n <= 0) return;
 
     if (copyhist) {
         term.histi = @mod(term.histi - 1 + HISTSIZE, HISTSIZE);
-        swapLines(&term.hist[idx(term.histi)], &term.line[idx(term.bot)]);
+        swapHistLine(&term.hist[idx(term.histi)], &term.line[idx(term.bot)]);
     }
 
     tsetdirt(orig, term.bot - n);
     tclearregion(0, term.bot - n + 1, term.col - 1, term.bot);
 
-    var i = term.bot;
-    while (i >= orig + n) : (i -= 1)
-        swapLines(&term.line[idx(i)], &term.line[idx(i - n)]);
+    if (n == 1) {
+        const bot_line = term.line[idx(term.bot)];
+        if (term.bot > orig) {
+            std.mem.copyBackwards(Line, term.line[idx(orig + 1) .. idx(term.bot) + 1], term.line[idx(orig)..idx(term.bot)]);
+        }
+        term.line[idx(orig)] = bot_line;
+    } else {
+        var i = term.bot;
+        while (i >= orig + n) : (i -= 1)
+            swapLines(&term.line[idx(i)], &term.line[idx(i - n)]);
+    }
 
     selscroll(orig, n);
     scrollimages(orig, n, false);
@@ -1275,10 +1339,11 @@ fn tscrolldown(orig: i32, n_in: i32, copyhist: bool) void {
 
 fn tscrollup(orig: i32, n_in: i32, copyhist: bool) void {
     const n = limit(n_in, 0, term.bot - orig + 1);
+    if (n <= 0) return;
 
     if (copyhist) {
         term.histi = @mod(term.histi + 1, HISTSIZE);
-        swapLines(&term.hist[idx(term.histi)], &term.line[idx(orig)]);
+        swapHistLine(&term.hist[idx(term.histi)], &term.line[idx(orig)]);
     }
 
     if (term.scr > 0 and term.scr < HISTSIZE) {
@@ -1289,9 +1354,17 @@ fn tscrollup(orig: i32, n_in: i32, copyhist: bool) void {
     tclearregion(0, orig, term.col - 1, orig + n - 1);
     tsetdirt(orig + n, term.bot);
 
-    var i = orig;
-    while (i <= term.bot - n) : (i += 1)
-        swapLines(&term.line[idx(i)], &term.line[idx(i + n)]);
+    if (n == 1) {
+        const top_line = term.line[idx(orig)];
+        if (term.bot > orig) {
+            std.mem.copyForwards(Line, term.line[idx(orig)..idx(term.bot)], term.line[idx(orig + 1) .. idx(term.bot) + 1]);
+        }
+        term.line[idx(term.bot)] = top_line;
+    } else {
+        var i = orig;
+        while (i <= term.bot - n) : (i += 1)
+            swapLines(&term.line[idx(i)], &term.line[idx(i + n)]);
+    }
 
     selscroll(orig, -n);
     scrollimages(orig, -n, copyhist);
@@ -1350,14 +1423,25 @@ fn csiparse() void {
 
     e.buf[e.len] = 0;
     while (p < e.len) {
-        var np: [*c]u8 = null;
-        var v = c.strtol(@ptrCast(&e.buf[p]), &np, 10);
-        const npi = @intFromPtr(np) - @intFromPtr(&e.buf);
-        if (npi == p) v = 0;
-        if (v == std.math.maxInt(c_long) or v == std.math.minInt(c_long)) v = -1;
-        e.arg[e.narg] = @truncate(v);
+        var neg = false;
+        var v: i64 = 0;
+        if (e.buf[p] == '-') {
+            neg = true;
+            p += 1;
+        } else if (e.buf[p] == '+') {
+            p += 1;
+        }
+        var overflow = false;
+        while (p < e.len and e.buf[p] >= '0' and e.buf[p] <= '9') : (p += 1) {
+            const d: i64 = e.buf[p] - '0';
+            if (v > @divTrunc(std.math.maxInt(i32), 10)) {
+                overflow = true;
+            } else {
+                v = v * 10 + d;
+            }
+        }
+        e.arg[e.narg] = if (overflow) -1 else @truncate(if (neg) -v else v);
         e.narg += 1;
-        p = npi;
         if (e.buf[p] != ';' or e.narg == ESC_ARG_SIZ) break;
         p += 1;
     }
@@ -1475,6 +1559,7 @@ fn tsetchar(u_in: Rune, attr: *const Glyph, px: i32, py: i32) void {
     l[xi].u = u;
     l[xi].ext = 0;
 
+    if ((attr.mode & ATTR_BLINK) != 0) term.has_blink = true;
     if (boxdraw.isboxdraw(u)) l[xi].mode |= ATTR_BOXDRAW;
 }
 
@@ -1491,19 +1576,31 @@ fn tclearregion(x1_in: i32, y1_in: i32, x2_in: i32, y2_in: i32) void {
     y1 = limit(y1, 0, term.row - 1);
     y2 = limit(y2, 0, term.row - 1);
 
+    if (sel.ob.x != -1 and sel.mode != SEL_EMPTY and sel.alt == isSet(MODE_ALTSCREEN)) {
+        if (sel.nb.y <= y2 and sel.ne.y >= y1) {
+            if (sel.type == SEL_RECTANGULAR) {
+                if (sel.nb.x <= x2 and sel.ne.x >= x1) selclear();
+            } else {
+                const start_after = (y2 < sel.nb.y) or (y2 == sel.nb.y and x2 < sel.nb.x);
+                const end_before = (y1 > sel.ne.y) or (y1 == sel.ne.y and x1 > sel.ne.x);
+                if (!start_after and !end_before) selclear();
+            }
+        }
+    }
+
+    const blank = Glyph{
+        .u = ' ',
+        .mode = 0,
+        .ext = 0,
+        .fg = term.c.attr.fg,
+        .bg = term.c.attr.bg,
+    };
+    const ux1 = idx(x1);
+    const ux2 = idx(x2) + 1;
+    @memset(term.dirty[idx(y1) .. idx(y2) + 1], true);
     var y = y1;
     while (y <= y2) : (y += 1) {
-        term.dirty[idx(y)] = true;
-        var px = x1;
-        while (px <= x2) : (px += 1) {
-            const gp = &term.line[idx(y)][idx(px)];
-            if (selected(px, y)) selclear();
-            gp.fg = term.c.attr.fg;
-            gp.bg = term.c.attr.bg;
-            gp.mode = 0;
-            gp.u = ' ';
-            gp.ext = 0;
-        }
+        @memset(term.line[idx(y)][ux1..ux2], blank);
     }
 }
 
@@ -1943,7 +2040,12 @@ fn csidump() void {
 }
 
 fn csireset() void {
-    csiescseq = .{};
+    csiescseq.len = 0;
+    csiescseq.priv = false;
+    csiescseq.narg = 0;
+    csiescseq.mode = .{ 0, 0 };
+    csiescseq.arg[0] = 0;
+    csiescseq.arg[1] = 0;
 }
 
 fn strhandle() void {
@@ -2155,23 +2257,49 @@ pub fn externalpipe(arg: *const Arg) void {
 
     _ = c.close(to[0]);
     const oldsigpipe = setSignal(c.SIGPIPE, c.SIG_IGN);
+    var outbuf: [4096]u8 = undefined;
+    var outlen: usize = 0;
     var newline = false;
     var n: i32 = 0;
-    while (n <= HISTSIZE + 2) : (n += 1) {
+    var write_err = false;
+    while (n <= HISTSIZE + 2 and !write_err) : (n += 1) {
         const bp = tlineHist(n);
         const lastpos = @min(tlinehistlen(n) + 1, term.col) - 1;
         if (lastpos < 0) break;
         if (lastpos == 0) continue;
         var i: i32 = 0;
         while (i <= lastpos) : (i += 1) {
-            if (xwrite(to[1], buf[0..glyphutf8(bp[idx(i)], &buf)]) < 0) break;
+            const glen = glyphutf8(bp[idx(i)], &buf);
+            if (outlen + glen > outbuf.len) {
+                if (xwrite(to[1], outbuf[0..outlen]) < 0) {
+                    write_err = true;
+                    break;
+                }
+                outlen = 0;
+            }
+            @memcpy(outbuf[outlen .. outlen + glen], buf[0..glen]);
+            outlen += glen;
         }
+        if (write_err) break;
         newline = (bp[idx(lastpos)].mode & ATTR_WRAP) != 0;
         if (newline) continue;
-        if (xwrite(to[1], "\n") < 0) break;
+        if (outlen + 1 > outbuf.len) {
+            if (xwrite(to[1], outbuf[0..outlen]) < 0) break;
+            outlen = 0;
+        }
+        outbuf[outlen] = '\n';
+        outlen += 1;
         newline = false;
     }
-    if (newline) _ = xwrite(to[1], "\n");
+    if (!write_err and newline) {
+        if (outlen + 1 > outbuf.len) {
+            _ = xwrite(to[1], outbuf[0..outlen]);
+            outlen = 0;
+        }
+        outbuf[outlen] = '\n';
+        outlen += 1;
+    }
+    if (outlen > 0) _ = xwrite(to[1], outbuf[0..outlen]);
     _ = c.close(to[1]);
     _ = setSignal(c.SIGPIPE, oldsigpipe);
 }
@@ -2496,19 +2624,25 @@ fn graphemewiden() void {
 fn tputc(u: Rune) void {
     var cbuf: [UTF_SIZ]u8 = undefined;
     var width: i32 = 1;
-    var len: usize = undefined;
+    var len: usize = 0;
 
     const control = iscontrol(u);
+    const need_utf8 = isSet(MODE_PRINT) or (term.esc & ESC_STR) != 0;
     if (!isSet(MODE_UTF8) and !isSet(MODE_SIXEL)) {
         cbuf[0] = @truncate(u);
         width = 1;
         len = 1;
+    } else if (u < 0x80) {
+        cbuf[0] = @truncate(u);
+        len = 1;
+        width = 1;
     } else {
-        len = utf8encode(u, &cbuf);
+        if (need_utf8) len = utf8encode(u, &cbuf);
         if (!control) {
             width = c.wcwidth(@bitCast(u));
             if (width == -1) {
                 cbuf = "\xef\xbf\xbd\x00".*;
+                len = 3;
                 width = 1;
             }
         }
@@ -2666,13 +2800,89 @@ fn tputc(u: Rune) void {
 fn twrite(buf: []const u8, show_ctrl: bool) usize {
     var n: usize = 0;
     while (n < buf.len) {
-        if (!show_ctrl and isSet(MODE_SIXEL) and (term.esc & ESC_STR) != 0) {
-            var e = n;
-            while (e < buf.len and !issixelterm(buf[e])) e += 1;
-            if (e > n) {
-                sixelappend(buf[n..e]);
+        if (!show_ctrl and term.esc == 0 and (term.mode & (MODE_PRINT | MODE_INSERT | MODE_SIXEL)) == 0 and
+            term.trantbl[idx(term.charset)] == CS_USA and !grapheme.zwj and !grapheme.ri)
+        {
+            const b0 = buf[n];
+            if (b0 >= 0x20 and b0 < 0x7f) {
+                var e = n + 1;
+                while (e < buf.len and buf[e] >= 0x20 and buf[e] < 0x7f) : (e += 1) {}
+                const run = buf[n..e];
+                var ri: usize = 0;
+                const attr = term.c.attr;
+                if ((attr.mode & ATTR_BLINK) != 0) term.has_blink = true;
+                while (ri < run.len) {
+                    if (isSet(MODE_WRAP) and (term.c.state & CURSOR_WRAPNEXT) != 0) {
+                        term.line[idx(term.c.y)][idx(term.c.x)].mode |= ATTR_WRAP;
+                        tnewline(true);
+                    }
+                    const y = term.c.y;
+                    if (sel.ob.x != -1 and between(y, sel.ob.y, sel.oe.y)) selclear();
+                    const l = term.line[idx(y)];
+                    const avail: usize = @intCast(term.col - term.c.x);
+                    const chunk = @min(avail, run.len - ri);
+                    const start_x: usize = idx(term.c.x);
+                    for (0..chunk) |k| {
+                        const xi = start_x + k;
+                        const prev_mode = l[xi].mode;
+                        if ((prev_mode & (ATTR_WIDE | ATTR_WDUMMY)) != 0) {
+                            if ((prev_mode & ATTR_WIDE) != 0 and xi + 1 < idx(term.col)) {
+                                l[xi + 1].u = ' ';
+                                l[xi + 1].ext = 0;
+                                l[xi + 1].mode &= ~ATTR_WDUMMY;
+                            } else if ((prev_mode & ATTR_WDUMMY) != 0 and xi > 0) {
+                                l[xi - 1].u = ' ';
+                                l[xi - 1].ext = 0;
+                                l[xi - 1].mode &= ~ATTR_WIDE;
+                            }
+                        }
+                        l[xi] = attr;
+                        l[xi].u = run[ri + k];
+                        l[xi].ext = 0;
+                    }
+                    term.dirty[idx(y)] = true;
+                    const end_x = term.c.x + @as(i32, @intCast(chunk));
+                    grapheme = .{
+                        .valid = true,
+                        .x = end_x - 1,
+                        .y = y,
+                        .wide = false,
+                        .ri = false,
+                    };
+                    if (end_x < term.col) {
+                        term.c.state &= ~CURSOR_WRAPNEXT;
+                        term.c.x = end_x;
+                    } else {
+                        term.c.x = term.col - 1;
+                        term.c.state |= CURSOR_WRAPNEXT;
+                    }
+                    ri += chunk;
+                }
+                graphememark();
                 n = e;
                 continue;
+            }
+        } else if (!show_ctrl and (term.esc & ESC_STR) != 0 and !isSet(MODE_PRINT)) {
+            if (isSet(MODE_SIXEL)) {
+                var e = n;
+                while (e < buf.len and !issixelterm(buf[e])) e += 1;
+                if (e > n) {
+                    sixelappend(buf[n..e]);
+                    n = e;
+                    continue;
+                }
+            } else if ((term.esc & ESC_DCS) == 0 and !(strescseq.type == '_' and strescseq.len == 0)) {
+                var e = n;
+                while (e < buf.len and buf[e] >= 0x20 and buf[e] != 0x7f and !(buf[e] >= 0x80 and buf[e] <= 0x9f)) e += 1;
+                if (e > n) {
+                    const chunk = buf[n..e];
+                    if (strreserve(strescseq.len + chunk.len + 1)) {
+                        @memcpy(strescseq.buf[strescseq.len .. strescseq.len + chunk.len], chunk);
+                        strescseq.len += chunk.len;
+                    }
+                    n = e;
+                    continue;
+                }
             }
         }
         var u: Rune = undefined;
@@ -2736,20 +2946,33 @@ pub fn tresize(col_in: i32, row: i32) void {
     term.dirty = xrealloc(bool, if (first) null else term.dirty, idx(row));
     term.tabs = xrealloc(bool, if (first) null else term.tabs, idx(col));
 
-    for (&term.hist) |*h| {
-        h.* = xrealloc(Glyph, if (first) null else h.*, idx(col));
-        var j = mincol;
-        while (j < col) : (j += 1) {
-            h.*[idx(j)] = term.c.attr;
-            h.*[idx(j)].u = ' ';
-            h.*[idx(j)].ext = 0;
-        }
-    }
+    if (first or col > term.maxcol) {
+        const blank = Glyph{
+            .u = ' ',
+            .mode = 0,
+            .ext = 0,
+            .fg = term.c.attr.fg,
+            .bg = term.c.attr.bg,
+        };
+        const bhl = xrealloc(Glyph, term.blank_hist, idx(col));
+        @memset(bhl[idx(mincol)..idx(col)], blank);
+        term.blank_hist = bhl;
 
-    i = 0;
-    while (i < minrow) : (i += 1) {
-        term.line[idx(i)] = xrealloc(Glyph, term.line[idx(i)], idx(col));
-        term.alt[idx(i)] = xrealloc(Glyph, term.alt[idx(i)], idx(col));
+        for (&term.hist) |*h| {
+            if (h.*) |existing| {
+                const resized = xrealloc(Glyph, existing, idx(col));
+                @memset(resized[idx(mincol)..idx(col)], blank);
+                h.* = resized;
+            }
+        }
+
+        i = 0;
+        while (i < minrow) : (i += 1) {
+            term.line[idx(i)] = xrealloc(Glyph, term.line[idx(i)], idx(col));
+            term.alt[idx(i)] = xrealloc(Glyph, term.alt[idx(i)], idx(col));
+        }
+    } else {
+        i = minrow;
     }
 
     while (i < row) : (i += 1) {
@@ -2772,14 +2995,16 @@ pub fn tresize(col_in: i32, row: i32) void {
     term.row = row;
     tsetscroll(0, row - 1);
     tmoveto(term.c.x, term.c.y);
-    const saved = term.c;
-    for (0..2) |_| {
-        if (mincol < col and 0 < minrow) tclearregion(mincol, 0, col - 1, minrow - 1);
-        if (0 < col and minrow < row) tclearregion(0, minrow, col - 1, row - 1);
-        tswapscreen();
-        tcursor(CURSOR_LOAD);
+    if (!first) {
+        const saved = term.c;
+        for (0..2) |_| {
+            if (mincol < col and 0 < minrow) tclearregion(mincol, 0, col - 1, minrow - 1);
+            if (0 < col and minrow < row) tclearregion(0, minrow, col - 1, row - 1);
+            tswapscreen();
+            tcursor(CURSOR_LOAD);
+        }
+        term.c = saved;
     }
-    term.c = saved;
     smoothreset();
 }
 
@@ -2821,13 +3046,15 @@ pub fn draw() void {
     if (scrollpx != 0) x.xclearborders();
     x.xfinishdraw();
 
-    var now: c.struct_timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
-    if (config.ximspot_update_interval != 0 and
-        timediff(now, term.last_ximspot_update) > @as(f64, @floatFromInt(config.ximspot_update_interval)))
-    {
-        x.xximspot(term.ocx, term.ocy);
-        term.last_ximspot_update = now;
+    if (config.ximspot_update_interval != 0 and (term.ocx != term.last_xim_x or term.ocy != term.last_xim_y)) {
+        var now: c.struct_timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
+        if (timediff(now, term.last_ximspot_update) > @as(f64, @floatFromInt(config.ximspot_update_interval))) {
+            x.xximspot(term.ocx, term.ocy);
+            term.last_ximspot_update = now;
+            term.last_xim_x = term.ocx;
+            term.last_xim_y = term.ocy;
+        }
     }
 }
 
@@ -2873,10 +3100,17 @@ fn capturestart(kind: Capture) void {
 }
 
 fn capturefinish() void {
+    defer {
+        sixellen = 0;
+        if (sixelcap > 1024 * 1024) {
+            c.free(sixelbuf);
+            sixelbuf = null;
+            sixelcap = 0;
+        }
+    }
     switch (capture) {
         .sixel => sixelfinish(),
         .kitty => {
-            defer sixellen = 0;
             if (!sixeloverflow) kitty.handle(if (sixelbuf) |b| b[0..sixellen] else &.{});
         },
     }
@@ -2987,7 +3221,7 @@ pub fn placepixels(pixels: [*]u32, w: u32, h: u32, pl: Placement) bool {
         }
     }
     if (nimages == MAX_IMAGES) deleteimage(0);
-    images[nimages] = .{
+    const new_img = Image{
         .handle = handle,
         .width = @intCast(w),
         .height = @intCast(h),
@@ -3000,10 +3234,15 @@ pub fn placepixels(pixels: [*]u32, w: u32, h: u32, pl: Placement) bool {
         .pid = pl.pid,
         .z = pl.z,
     };
-    const rows = imagerows(&images[nimages]);
-    const cols = imagecols(&images[nimages]);
+    var pos: usize = nimages;
+    while (pos > 0 and images[pos - 1].z > new_img.z) : (pos -= 1) {
+        images[pos] = images[pos - 1];
+    }
+    images[pos] = new_img;
+    const rows = imagerows(&images[pos]);
+    const cols = imagecols(&images[pos]);
     nimages += 1;
-    dirtyimage(&images[nimages - 1]);
+    dirtyimage(&images[pos]);
 
     const startx = term.c.x;
     switch (pl.cursor) {
@@ -3137,6 +3376,7 @@ fn rowtouched(y: i32) bool {
 }
 
 fn dirtyimagerows() void {
+    if (nimages == 0) return;
     @memset(imgdraw[0..nimages], false);
     var changed = true;
     while (changed) {
@@ -3157,16 +3397,10 @@ fn dirtyimagerows() void {
 }
 
 fn drawimages(below: bool) void {
-    var order: [MAX_IMAGES]u16 = undefined;
-    for (0..nimages) |i| {
-        var j = i;
-        while (j > 0 and images[order[j - 1]].z > images[i].z) : (j -= 1) order[j] = order[j - 1];
-        order[j] = @intCast(i);
-    }
+    if (nimages == 0) return;
     var textrows: [2]i32 = .{ std.math.maxInt(i32), -1 };
     const cell = x.xcellsize();
-    for (order[0..nimages]) |oi| {
-        const img = &images[oi];
+    for (images[0..nimages], 0..) |*img, oi| {
         if (!imgdraw[oi] or (img.z < 0) != below) continue;
         const rows = visiblerows(img) orelse continue;
         const row = img.row + term.scr;
