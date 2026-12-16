@@ -108,6 +108,8 @@ const XWindow = struct {
     cmap: c.Colormap = 0,
     win: c.Window = 0,
     buf: c.Drawable = 0,
+    buf_w: i32 = 0,
+    buf_h: i32 = 0,
     specbuf: [*]c.XftGlyphFontSpec = undefined,
     xembed: c.Atom = 0,
     wmdeletewin: c.Atom = 0,
@@ -115,6 +117,11 @@ const XWindow = struct {
     netwmicon: c.Atom = 0,
     netwmiconname: c.Atom = 0,
     netwmpid: c.Atom = 0,
+    clipboard: c.Atom = 0,
+    incr: c.Atom = 0,
+    targets: c.Atom = 0,
+    argb32_fmt: ?*c.XRenderPictFormat = null,
+    img_gc: c.GC = null,
     xim: c.XIM = null,
     xic: c.XIC = null,
     draw: ?*c.XftDraw = null,
@@ -147,7 +154,10 @@ const Font = struct {
     rbearing: i16 = 0,
     match: [*c]c.XftFont = null,
     set: [*c]c.FcFontSet = null,
+    cset: [*c]c.FcFontSet = null,
     pattern: ?*c.FcPattern = null,
+    ascii: [128]c.FT_UInt = @splat(0),
+    ascii_init: bool = false,
 };
 
 const DC = struct {
@@ -178,6 +188,7 @@ const handler: [c.LASTEvent]?XEventHandler = blk: {
     h[c.SelectionNotify] = selnotify;
     h[c.PropertyNotify] = propnotify;
     h[c.SelectionRequest] = selrequest;
+    h[c.SelectionClear] = selclear;
     break :blk h;
 };
 
@@ -201,9 +212,34 @@ const Fontcache = struct {
 var frc: ?[*]Fontcache = null;
 var frclen: usize = 0;
 var frccap: usize = 0;
+var spare_loaded = false;
+var base_font_pattern: ?*c.FcPattern = null;
 var usedfont: [*:0]const u8 = "";
 var usedfontsize: f64 = 0;
 var defaultfontsize: f64 = 0;
+
+const GCACHE_SIZE = 1024;
+const GlyphCacheEntry = struct {
+    rune: Rune = 0,
+    flags: i32 = -1,
+    font: [*c]c.XftFont = null, // null => negative (tofu) cache
+    glyph: c.FT_UInt = 0,
+};
+var gcache: [GCACHE_SIZE]GlyphCacheEntry = @splat(.{});
+
+fn gcacheClear() void {
+    gcache = @splat(.{});
+}
+
+inline fn gcacheSlot(rune: Rune, flags: i32) usize {
+    return ((rune *% 2654435761) ^ (@as(u32, @bitCast(flags)) *% 40503)) & (GCACHE_SIZE - 1);
+}
+
+var pending_w: i32 = 0;
+var pending_h: i32 = 0;
+var resize_pending = false;
+var expose_pending = false;
+var xev_dirty = false;
 
 var cursorblinks = false;
 
@@ -214,8 +250,38 @@ var xmousebg: c.XColor = .{};
 var damage: be.Damage = .{ .full = true };
 
 inline fn drawrect(color: *const c.XftColor, x: i32, y: i32, w: i32, h: i32) void {
-    if (w > 0 and h > 0) damage.add(y, y + h);
+    if (w <= 0 or h <= 0) return;
+    damage.add(y, y + h);
     c.XftDrawRect(xw.draw, color, x, y, @bitCast(w), @bitCast(h));
+}
+
+inline fn packMask(val16: u16, mask: c_ulong) c_ulong {
+    if (mask == 0) return 0;
+    const shift: u6 = @intCast(@ctz(mask));
+    const shifted = mask >> shift;
+    const bits: u6 = @intCast(@popCount(shifted));
+    const v: c_ulong = if (bits >= 16) val16 else (@as(c_ulong, val16) >> @intCast(16 - bits));
+    return (v << shift) & mask;
+}
+
+inline fn makeColor(r16: u16, g16: u16, b16: u16, a16: u16) c.XftColor {
+    var col = c.XftColor{
+        .pixel = 0,
+        .color = .{ .red = r16, .green = g16, .blue = b16, .alpha = a16 },
+    };
+    if (xw.vis != null and xw.vis.*.class == c.TrueColor) {
+        const amask: c_ulong = if (xw.depth == 32)
+            (~(xw.vis.*.red_mask | xw.vis.*.green_mask | xw.vis.*.blue_mask)) & 0xffffffff
+        else
+            0;
+        col.pixel = packMask(r16, xw.vis.*.red_mask) |
+            packMask(g16, xw.vis.*.green_mask) |
+            packMask(b16, xw.vis.*.blue_mask) |
+            packMask(a16, amask);
+    } else {
+        _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &col.color, &col);
+    }
+    return col;
 }
 
 fn internAtom(name: [*:0]const u8) c.Atom {
@@ -228,14 +294,12 @@ pub fn clipcopy(_: *const Arg) void {
 
     if (xsel.primary) |p| {
         xsel.clipboard = flint.xstrdup(p);
-        const clipboard = internAtom("CLIPBOARD");
-        _ = c.XSetSelectionOwner(xw.dpy, clipboard, xw.win, c.CurrentTime);
+        _ = c.XSetSelectionOwner(xw.dpy, xw.clipboard, xw.win, c.CurrentTime);
     }
 }
 
 pub fn clippaste(_: *const Arg) void {
-    const clipboard = internAtom("CLIPBOARD");
-    _ = c.XConvertSelection(xw.dpy, clipboard, xsel.xtarget, clipboard, xw.win, c.CurrentTime);
+    _ = c.XConvertSelection(xw.dpy, xw.clipboard, xsel.xtarget, xw.clipboard, xw.win, c.CurrentTime);
 }
 
 pub fn selpaste(_: *const Arg) void {
@@ -351,10 +415,21 @@ fn bpress(e: *c.XEvent) void {
     }
 }
 
+fn selclear(e: *c.XEvent) void {
+    const sel = e.xselectionclear.selection;
+    if (sel == c.XA_PRIMARY) {
+        c.free(xsel.primary);
+        xsel.primary = null;
+        flint.selclear();
+    } else if (sel == xw.clipboard) {
+        c.free(xsel.clipboard);
+        xsel.clipboard = null;
+    }
+}
+
 fn propnotify(e: *c.XEvent) void {
-    const clipboard = internAtom("CLIPBOARD");
     const xpev = &e.xproperty;
-    if (xpev.state == c.PropertyNewValue and (xpev.atom == c.XA_PRIMARY or xpev.atom == clipboard))
+    if (xpev.state == c.PropertyNewValue and (xpev.atom == c.XA_PRIMARY or xpev.atom == xw.clipboard))
         selnotify(e);
 }
 
@@ -367,7 +442,7 @@ fn selnotify(e: *c.XEvent) void {
     var typ: c.Atom = 0;
     var property: c.Atom = c.None;
 
-    const incratom = internAtom("INCR");
+    const incratom = xw.incr;
 
     if (e.type == c.SelectionNotify) {
         property = e.xselection.property;
@@ -430,17 +505,15 @@ fn selrequest(e: *c.XEvent) void {
 
     xev.xselection.property = c.None;
 
-    const xa_targets = internAtom("TARGETS");
-    if (xsre.target == xa_targets) {
+    if (xsre.target == xw.targets) {
         const string: c.Atom = xsel.xtarget;
         _ = c.XChangeProperty(xsre.display, xsre.requestor, xsre.property, c.XA_ATOM, 32, c.PropModeReplace, @ptrCast(&string), 1);
         xev.xselection.property = xsre.property;
     } else if (xsre.target == xsel.xtarget or xsre.target == c.XA_STRING) {
-        const clipboard = internAtom("CLIPBOARD");
         var seltext: ?[*:0]u8 = undefined;
         if (xsre.selection == c.XA_PRIMARY) {
             seltext = xsel.primary;
-        } else if (xsre.selection == clipboard) {
+        } else if (xsre.selection == xw.clipboard) {
             seltext = xsel.clipboard;
         } else {
             std.debug.print("Unhandled clipboard selection 0x{x}\n", .{xsre.selection});
@@ -509,11 +582,15 @@ fn xresize(col: i32, row: i32) void {
     win.tw = col * win.cw;
     win.th = row * win.ch;
 
-    _ = c.XFreePixmap(xw.dpy, xw.buf);
-    xw.buf = c.XCreatePixmap(xw.dpy, xw.win, @intCast(win.w), @intCast(win.h), @intCast(xw.depth));
-    c.XftDrawChange(xw.draw, xw.buf);
+    if (xw.buf == 0 or xw.buf_w != win.w or xw.buf_h != win.h) {
+        if (xw.buf != 0) _ = c.XFreePixmap(xw.dpy, xw.buf);
+        xw.buf = c.XCreatePixmap(xw.dpy, xw.win, @intCast(win.w), @intCast(win.h), @intCast(xw.depth));
+        xw.buf_w = win.w;
+        xw.buf_h = win.h;
+        c.XftDrawChange(xw.draw, xw.buf);
+        xclear(0, 0, win.w, win.h);
+    }
     damage.setfull();
-    xclear(0, 0, win.w, win.h);
 
     xw.specbuf = flint.xrealloc(c.XftGlyphFontSpec, xw.specbuf, idx(col));
 }
@@ -650,7 +727,7 @@ fn xgeommasktogravity(mask: c_int) c_int {
     };
 }
 
-fn xloadfont(f: *Font, pattern: ?*c.FcPattern) bool {
+fn xloadfont(f: *Font, pattern: ?*c.FcPattern, measure_ascii: bool) bool {
     const configured = c.FcPatternDuplicate(pattern) orelse return true;
 
     _ = c.FcConfigSubstitute(null, configured, c.FcMatchPattern);
@@ -685,11 +762,10 @@ fn xloadfont(f: *Font, pattern: ?*c.FcPattern) bool {
         }
     }
 
-    var extents: c.XGlyphInfo = undefined;
-    c.XftTextExtentsUtf8(xw.dpy, f.match, config.ascii_printable.ptr, config.ascii_printable.len, &extents);
-
     f.set = null;
+    f.cset = null;
     f.pattern = configured;
+    f.ascii_init = false;
 
     f.ascent = f.match.*.ascent;
     f.descent = f.match.*.descent;
@@ -697,7 +773,13 @@ fn xloadfont(f: *Font, pattern: ?*c.FcPattern) bool {
     f.rbearing = @intCast(f.match.*.max_advance_width);
 
     f.height = f.ascent + f.descent;
-    f.width = flint.divceil(extents.xOff, @intCast(config.ascii_printable.len));
+    if (measure_ascii) {
+        var extents: c.XGlyphInfo = undefined;
+        c.XftTextExtentsUtf8(xw.dpy, f.match, config.ascii_printable.ptr, config.ascii_printable.len, &extents);
+        f.width = flint.divceil(extents.xOff, @intCast(config.ascii_printable.len));
+    } else {
+        f.width = dc.font.width;
+    }
 
     return false;
 }
@@ -730,7 +812,7 @@ fn xloadfonts(fontstr: [*:0]const u8, fontsize: f64) void {
         defaultfontsize = usedfontsize;
     }
 
-    if (xloadfont(&dc.font, pattern))
+    if (xloadfont(&dc.font, pattern, true))
         die("can't open font {s}\n", .{std.mem.span(fontstr)});
 
     if (usedfontsize < 0) {
@@ -745,22 +827,40 @@ fn xloadfonts(fontstr: [*:0]const u8, fontsize: f64) void {
     win.ch = @intFromFloat(@ceil(fh * config.chscale));
     win.cyo = @intFromFloat(@ceil(fh * (config.chscale - 1) / 2));
 
-    _ = c.FcPatternDel(pattern, c.FC_SLANT);
-    _ = c.FcPatternAddInteger(pattern, c.FC_SLANT, c.FC_SLANT_ITALIC);
-    if (xloadfont(&dc.ifont, pattern))
-        die("can't open font {s}\n", .{std.mem.span(fontstr)});
+    // Defer italic/bold/bold-italic font loading until first use
+    if (base_font_pattern) |bp| c.FcPatternDestroy(bp);
+    base_font_pattern = pattern;
+    dc.ifont = .{};
+    dc.bfont = .{};
+    dc.ibfont = .{};
+    spare_loaded = false;
+    gcacheClear();
+}
 
-    _ = c.FcPatternDel(pattern, c.FC_WEIGHT);
-    _ = c.FcPatternAddInteger(pattern, c.FC_WEIGHT, c.FC_WEIGHT_BOLD);
-    if (xloadfont(&dc.ibfont, pattern))
-        die("can't open font {s}\n", .{std.mem.span(fontstr)});
-
-    _ = c.FcPatternDel(pattern, c.FC_SLANT);
-    _ = c.FcPatternAddInteger(pattern, c.FC_SLANT, c.FC_SLANT_ROMAN);
-    if (xloadfont(&dc.bfont, pattern))
-        die("can't open font {s}\n", .{std.mem.span(fontstr)});
-
-    c.FcPatternDestroy(pattern);
+fn ensureStyleFont(style: i32) *Font {
+    const f: *Font = switch (style) {
+        FRC_ITALIC => &dc.ifont,
+        FRC_BOLD => &dc.bfont,
+        FRC_ITALICBOLD => &dc.ibfont,
+        else => return &dc.font,
+    };
+    if (f.match != null) return f;
+    const bp = base_font_pattern orelse return &dc.font;
+    const pat = c.FcPatternDuplicate(bp) orelse return &dc.font;
+    defer c.FcPatternDestroy(pat);
+    if (style == FRC_ITALIC or style == FRC_ITALICBOLD) {
+        _ = c.FcPatternDel(pat, c.FC_SLANT);
+        _ = c.FcPatternAddInteger(pat, c.FC_SLANT, c.FC_SLANT_ITALIC);
+    } else {
+        _ = c.FcPatternDel(pat, c.FC_SLANT);
+        _ = c.FcPatternAddInteger(pat, c.FC_SLANT, c.FC_SLANT_ROMAN);
+    }
+    if (style == FRC_BOLD or style == FRC_ITALICBOLD) {
+        _ = c.FcPatternDel(pat, c.FC_WEIGHT);
+        _ = c.FcPatternAddInteger(pat, c.FC_WEIGHT, c.FC_WEIGHT_BOLD);
+    }
+    if (xloadfont(f, pat, false)) return &dc.font;
+    return f;
 }
 
 fn xloadsparefont(pattern: ?*c.FcPattern, flags: i32) bool {
@@ -782,20 +882,21 @@ fn xloadsparefont(pattern: ?*c.FcPattern, flags: i32) bool {
 }
 
 fn xloadsparefonts() void {
+    if (spare_loaded) return;
+    spare_loaded = true;
     var fontval: f64 = 0;
-
-    if (frclen != 0) die("can't embed spare fonts. cache isn't empty", .{});
 
     const fc = config.font2.len;
     if (fc == 0) return;
 
-    if (frccap < 4 * fc) {
-        frccap = 4 * fc;
+    if (frccap < frclen + 4 * fc) {
+        frccap = frclen + 4 * fc;
         frc = flint.xrealloc(Fontcache, frc, frccap);
     }
 
     for (config.font2) |fp| {
-        const pattern = parsefontpattern(fp) orelse die("can't open spare font {s}\n", .{std.mem.span(fp)});
+        if (fp[0] == 0 or std.mem.orderZ(u8, fp, usedfont) == .eq) continue;
+        const pattern = parsefontpattern(fp) orelse continue;
 
         if (defaultfontsize > 0) {
             const sizeshift = usedfontsize - defaultfontsize;
@@ -835,13 +936,21 @@ fn xloadsparefonts() void {
 }
 
 fn xunloadfont(f: *Font) void {
-    c.XftFontClose(xw.dpy, f.match);
-    c.FcPatternDestroy(f.pattern);
+    if (f.match != null) c.XftFontClose(xw.dpy, f.match);
+    if (f.pattern != null) c.FcPatternDestroy(f.pattern);
     if (f.set != null) c.FcFontSetDestroy(f.set);
+    if (f.cset != null) c.FcFontSetDestroy(f.cset);
+    f.* = .{};
 }
 
 fn xunloadfonts() void {
     hb.unload();
+    gcacheClear();
+    spare_loaded = false;
+    if (base_font_pattern) |bp| {
+        c.FcPatternDestroy(bp);
+        base_font_pattern = null;
+    }
 
     while (frclen > 0) {
         frclen -= 1;
@@ -973,8 +1082,6 @@ fn xinit(cols: c_uint, rows: c_uint) void {
     usedfont = be.opt_font orelse config.font;
     xloadfonts(usedfont, 0);
 
-    xloadsparefonts();
-
     xw.cmap = c.XCreateColormap(xw.dpy, parent, xw.vis, c.None);
     xloadcols();
 
@@ -988,7 +1095,7 @@ fn xinit(cols: c_uint, rows: c_uint) void {
     xw.attrs.background_pixel = dc.col[config.defaultbg].pixel;
     xw.attrs.border_pixel = dc.col[config.defaultbg].pixel;
     xw.attrs.bit_gravity = c.NorthWestGravity;
-    xw.attrs.event_mask = c.FocusChangeMask | c.KeyPressMask | c.KeyReleaseMask |
+    xw.attrs.event_mask = c.FocusChangeMask | c.KeyPressMask |
         c.ExposureMask | c.VisibilityChangeMask | c.StructureNotifyMask |
         c.ButtonMotionMask | c.ButtonPressMask | c.ButtonReleaseMask;
     xw.attrs.colormap = xw.cmap;
@@ -997,6 +1104,8 @@ fn xinit(cols: c_uint, rows: c_uint) void {
 
     gcvalues.graphics_exposures = c.False;
     xw.buf = c.XCreatePixmap(xw.dpy, xw.win, @intCast(win.w), @intCast(win.h), @intCast(xw.depth));
+    xw.buf_w = win.w;
+    xw.buf_h = win.h;
     dc.gc = c.XCreateGC(xw.dpy, xw.buf, c.GCGraphicsExposures, &gcvalues);
     _ = c.XSetForeground(xw.dpy, dc.gc, dc.col[config.defaultbg].pixel);
     _ = c.XFillRectangle(xw.dpy, xw.buf, dc.gc, 0, 0, @intCast(win.w), @intCast(win.h));
@@ -1006,18 +1115,24 @@ fn xinit(cols: c_uint, rows: c_uint) void {
 
     xw.draw = c.XftDrawCreate(xw.dpy, xw.buf, xw.vis, xw.cmap);
 
-    ximopen(xw.dpy);
-
     cursor = c.XCreateFontCursor(xw.dpy, config.mouseshape);
     _ = c.XDefineCursor(xw.dpy, xw.win, cursor);
 
-    if (c.XParseColor(xw.dpy, xw.cmap, config.colorname[config.mousefg], &xmousefg) == 0) {
+    if (config.mousefg < dc.collen) {
+        xmousefg.red = dc.col[config.mousefg].color.red;
+        xmousefg.green = dc.col[config.mousefg].color.green;
+        xmousefg.blue = dc.col[config.mousefg].color.blue;
+    } else {
         xmousefg.red = 0xffff;
         xmousefg.green = 0xffff;
         xmousefg.blue = 0xffff;
     }
 
-    if (c.XParseColor(xw.dpy, xw.cmap, config.colorname[config.mousebg], &xmousebg) == 0) {
+    if (config.mousebg < dc.collen) {
+        xmousebg.red = dc.col[config.mousebg].color.red;
+        xmousebg.green = dc.col[config.mousebg].color.green;
+        xmousebg.blue = dc.col[config.mousebg].color.blue;
+    } else {
         xmousebg.red = 0x0000;
         xmousebg.green = 0x0000;
         xmousebg.blue = 0x0000;
@@ -1025,29 +1140,43 @@ fn xinit(cols: c_uint, rows: c_uint) void {
 
     _ = c.XRecolorCursor(xw.dpy, cursor, &xmousefg, &xmousebg);
 
-    xw.xembed = internAtom("_XEMBED");
-    xw.wmdeletewin = internAtom("WM_DELETE_WINDOW");
-    xw.netwmname = internAtom("_NET_WM_NAME");
-    xw.netwmiconname = internAtom("_NET_WM_ICON_NAME");
+    var atom_names = [_][*c]u8{
+        @constCast("_XEMBED"),
+        @constCast("WM_DELETE_WINDOW"),
+        @constCast("_NET_WM_NAME"),
+        @constCast("_NET_WM_ICON_NAME"),
+        @constCast("_NET_WM_ICON"),
+        @constCast("_NET_WM_PID"),
+        @constCast("UTF8_STRING"),
+        @constCast("CLIPBOARD"),
+        @constCast("INCR"),
+        @constCast("TARGETS"),
+    };
+    var atoms: [atom_names.len]c.Atom = @splat(c.None);
+    _ = c.XInternAtoms(xw.dpy, &atom_names, @intCast(atom_names.len), c.False, &atoms);
+    xw.xembed = atoms[0];
+    xw.wmdeletewin = atoms[1];
+    xw.netwmname = atoms[2];
+    xw.netwmiconname = atoms[3];
+    xw.netwmicon = atoms[4];
+    xw.netwmpid = atoms[5];
+    xsel.xtarget = if (atoms[6] != c.None) atoms[6] else c.XA_STRING;
+    xw.clipboard = atoms[7];
+    xw.incr = atoms[8];
+    xw.targets = atoms[9];
     _ = c.XSetWMProtocols(xw.dpy, xw.win, &xw.wmdeletewin, 1);
 
-    setIcon();
-
-    xw.netwmpid = internAtom("_NET_WM_PID");
     _ = c.XChangeProperty(xw.dpy, xw.win, xw.netwmpid, c.XA_CARDINAL, 32, c.PropModeReplace, @ptrCast(&thispid), 1);
 
     win.mode = MODE_NUMLOCK;
     flint.resettitle();
     _ = c.XMapWindow(xw.dpy, xw.win);
     xhints();
-    _ = c.XSync(xw.dpy, c.False);
 
     _ = c.clock_gettime(c.CLOCK_MONOTONIC, &xsel.tclick1);
-    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &xsel.tclick2);
+    xsel.tclick2 = xsel.tclick1;
     xsel.primary = null;
     xsel.clipboard = null;
-    xsel.xtarget = internAtom("UTF8_STRING");
-    if (xsel.xtarget == c.None) xsel.xtarget = c.XA_STRING;
 }
 
 // Whether Xft can actually draw glyph gi of f. Fonts whose glyphs are SVG
@@ -1071,7 +1200,7 @@ fn addfrc(f: [*c]c.XftFont, flags: i32, rune: Rune) usize {
 
 // Finds a font for rune that none of the cached ones has, adds it to the
 // cache and returns its index there.
-fn xfallback(font: *Font, flags: i32, color: bool, rune: Rune, fcres: *c.FcResult) usize {
+fn xfallback(font: *Font, flags: i32, color: bool, rune: Rune, fcres: *c.FcResult) ?usize {
     const fcpattern = c.FcPatternDuplicate(font.pattern);
     defer c.FcPatternDestroy(fcpattern);
     const fccharset = c.FcCharSetCreate();
@@ -1084,21 +1213,25 @@ fn xfallback(font: *Font, flags: i32, color: bool, rune: Rune, fcres: *c.FcResul
     _ = c.FcConfigSubstitute(null, fcpattern, c.FcMatchPattern);
     c.FcDefaultSubstitute(fcpattern);
 
-    // Best candidates first; take the first one that has the character and
-    // can draw it.
+    const set_slot = if (color) &font.cset else &font.set;
+    if (set_slot.* == null) {
+        const sortpat = c.FcPatternDuplicate(font.pattern);
+        defer c.FcPatternDestroy(sortpat);
+        if (color) _ = c.FcPatternAddBool(sortpat, c.FC_COLOR, 1);
+        _ = c.FcConfigSubstitute(null, sortpat, c.FcMatchPattern);
+        c.FcDefaultSubstitute(sortpat);
+        set_slot.* = c.FcFontSort(null, sortpat, 1, null, fcres);
+    }
+
     var size: f64 = 0;
     _ = c.FcPatternGetDouble(font.match.*.pattern, c.FC_PIXEL_SIZE, 0, &size);
-    if (c.FcFontSort(null, fcpattern, 0, null, fcres)) |set| {
-        defer c.FcFontSetDestroy(set);
+    if (set_slot.*) |set| {
         var tries: usize = 0;
         for (set.*.fonts[0..@intCast(set.*.nfont)]) |cand| {
             if (tries == 8) break;
             var cs: ?*c.FcCharSet = null;
             if (c.FcPatternGetCharSet(cand, c.FC_CHARSET, 0, &cs) != c.FcResultMatch or
                 c.FcCharSetHasChar(cs, rune) == 0) continue;
-            // Xft draws bitmap colour glyphs (Noto Color Emoji) but not
-            // vector ones: SVG fonts draw nothing and COLR fonts make the X
-            // server reject the glyph upload (BadLength), killing flint.
             var colorfont: c.FcBool = 0;
             var outline: c.FcBool = 1;
             _ = c.FcPatternGetBool(cand, c.FC_COLOR, 0, &colorfont);
@@ -1107,8 +1240,6 @@ fn xfallback(font: *Font, flags: i32, color: bool, rune: Rune, fcres: *c.FcResul
             tries += 1;
 
             const fp = c.FcFontRenderPrepare(null, fcpattern, cand) orelse continue;
-            // Bitmap colour fonts (Noto Color Emoji) otherwise open at their
-            // native 109px: glyphs that large fail X requests with BadLength.
             if (size > 0) {
                 _ = c.FcPatternDel(fp, c.FC_PIXEL_SIZE);
                 _ = c.FcPatternAddDouble(fp, c.FC_PIXEL_SIZE, size);
@@ -1123,16 +1254,7 @@ fn xfallback(font: *Font, flags: i32, color: bool, rune: Rune, fcres: *c.FcResul
             c.XftFontClose(xw.dpy, xf);
         }
     }
-
-    // Nothing can draw it: cache the plain best match, so that the miss is
-    // remembered (its unicodep) and tofu is drawn.
-    if (font.set == null) font.set = c.FcFontSort(null, font.pattern, 1, null, fcres);
-    var fcsets = [_][*c]c.FcFontSet{font.set};
-    const fontpattern = c.FcFontSetMatch(null, &fcsets, 1, fcpattern, fcres);
-    const xf = c.XftFontOpenPattern(xw.dpy, fontpattern);
-    if (xf == null)
-        die("XftFontOpenPattern failed seeking fallback font: {s}\n", .{flint.strerr()});
-    return addfrc(xf, flags, rune);
+    return null;
 }
 
 fn xmakeglyphfontspecs(specs: [*]c.XftGlyphFontSpec, glyphs: [*]Glyph, len: i32, x: i32, y: i32) i32 {
@@ -1161,13 +1283,13 @@ fn xmakeglyphfontspecs(specs: [*]c.XftGlyphFontSpec, glyphs: [*]Glyph, len: i32,
             frcflags = FRC_NORMAL;
             runewidth = @as(f32, @floatFromInt(win.cw)) * (if ((mode & flint.ATTR_WIDE) != 0) @as(f32, 2.0) else 1.0);
             if ((mode & flint.ATTR_ITALIC) != 0 and (mode & flint.ATTR_BOLD) != 0) {
-                font = &dc.ibfont;
+                font = ensureStyleFont(FRC_ITALICBOLD);
                 frcflags = FRC_ITALICBOLD;
             } else if ((mode & flint.ATTR_ITALIC) != 0) {
-                font = &dc.ifont;
+                font = ensureStyleFont(FRC_ITALIC);
                 frcflags = FRC_ITALIC;
             } else if ((mode & flint.ATTR_BOLD) != 0) {
-                font = &dc.bfont;
+                font = ensureStyleFont(FRC_BOLD);
                 frcflags = FRC_BOLD;
             }
             yp = winy + @as(f32, @floatFromInt(font.ascent + win.cyo));
@@ -1181,7 +1303,15 @@ fn xmakeglyphfontspecs(specs: [*]c.XftGlyphFontSpec, glyphs: [*]Glyph, len: i32,
         if ((mode & flint.ATTR_BOXDRAW) != 0) {
             glyphidx = boxdraw.boxdrawindex(&glyphs[i]);
         } else if (!color) {
-            glyphidx = c.XftCharIndex(xw.dpy, font.match, rune);
+            if (rune < 128) {
+                if (!font.ascii_init) {
+                    for (0..128) |ch| font.ascii[ch] = c.XftCharIndex(xw.dpy, font.match, @intCast(ch));
+                    font.ascii_init = true;
+                }
+                glyphidx = font.ascii[rune];
+            } else {
+                glyphidx = c.XftCharIndex(xw.dpy, font.match, rune);
+            }
         }
         if (glyphidx != 0) {
             specs[numspecs] = .{ .font = font.match, .glyph = glyphidx, .x = @intFromFloat(xp), .y = @intFromFloat(yp) };
@@ -1190,20 +1320,40 @@ fn xmakeglyphfontspecs(specs: [*]c.XftGlyphFontSpec, glyphs: [*]Glyph, len: i32,
             continue;
         }
 
+        const slot = gcacheSlot(rune, flags);
+        const ge = &gcache[slot];
+        if (ge.rune == rune and ge.flags == flags) {
+            specs[numspecs] = .{ .font = ge.font orelse font.match, .glyph = ge.glyph, .x = @intFromFloat(xp), .y = @intFromFloat(yp) };
+            xp += runewidth;
+            numspecs += 1;
+            continue;
+        }
+
+        if (!spare_loaded) xloadsparefonts();
+
+        var found_font: [*c]c.XftFont = null;
         var f: usize = 0;
         while (f < frclen) : (f += 1) {
             const fe = &frc.?[f];
+            if (fe.flags != flags) continue;
             glyphidx = c.XftCharIndex(xw.dpy, fe.font, rune);
-            if (glyphidx != 0 and fe.flags == flags) break;
-            if (glyphidx == 0 and fe.flags == flags and fe.unicodep == rune) break;
+            if (glyphidx != 0) {
+                found_font = fe.font;
+                break;
+            }
         }
 
-        if (f >= frclen) {
-            f = xfallback(font, flags, color, rune, &fcres);
-            glyphidx = c.XftCharIndex(xw.dpy, frc.?[f].font, rune);
+        if (found_font == null) {
+            if (xfallback(font, flags, color, rune, &fcres)) |fi| {
+                found_font = frc.?[fi].font;
+                glyphidx = c.XftCharIndex(xw.dpy, found_font, rune);
+            } else {
+                glyphidx = 0;
+            }
         }
 
-        specs[numspecs] = .{ .font = frc.?[f].font, .glyph = glyphidx, .x = @intFromFloat(xp), .y = @intFromFloat(yp) };
+        ge.* = .{ .rune = rune, .flags = flags, .font = found_font, .glyph = glyphidx };
+        specs[numspecs] = .{ .font = found_font orelse font.match, .glyph = glyphidx, .x = @intFromFloat(xp), .y = @intFromFloat(yp) };
         xp += runewidth;
         numspecs += 1;
     }
@@ -1237,23 +1387,17 @@ fn xdrawglyphfontspecs(specs: [*]const c.XftGlyphFontSpec, base_in: Glyph, len: 
         base.fg = config.defaultattr;
     }
 
+    _ = &colfg;
+    _ = &colbg;
     if (flint.isTruecol(base.fg)) {
-        colfg.alpha = 0xffff;
-        colfg.red = truered(base.fg);
-        colfg.green = truegreen(base.fg);
-        colfg.blue = trueblue(base.fg);
-        _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &colfg, &truefg);
+        truefg = makeColor(truered(base.fg), truegreen(base.fg), trueblue(base.fg), 0xffff);
         fg = &truefg;
     } else {
         fg = &dc.col[base.fg];
     }
 
     if (flint.isTruecol(base.bg)) {
-        colbg.alpha = 0xffff;
-        colbg.green = truegreen(base.bg);
-        colbg.red = truered(base.bg);
-        colbg.blue = trueblue(base.bg);
-        _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &colbg, &truebg);
+        truebg = makeColor(truered(base.bg), truegreen(base.bg), trueblue(base.bg), 0xffff);
         bg = &truebg;
     } else {
         bg = &dc.col[base.bg];
@@ -1263,32 +1407,20 @@ fn xdrawglyphfontspecs(specs: [*]const c.XftGlyphFontSpec, base_in: Glyph, len: 
         if (fg == &dc.col[config.defaultfg]) {
             fg = &dc.col[config.defaultbg];
         } else {
-            colfg.red = ~fg.color.red;
-            colfg.green = ~fg.color.green;
-            colfg.blue = ~fg.color.blue;
-            colfg.alpha = fg.color.alpha;
-            _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &colfg, &revfg);
+            revfg = makeColor(~fg.color.red, ~fg.color.green, ~fg.color.blue, fg.color.alpha);
             fg = &revfg;
         }
 
         if (bg == &dc.col[config.defaultbg]) {
             bg = &dc.col[config.defaultfg];
         } else {
-            colbg.red = ~bg.color.red;
-            colbg.green = ~bg.color.green;
-            colbg.blue = ~bg.color.blue;
-            colbg.alpha = bg.color.alpha;
-            _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &colbg, &revbg);
+            revbg = makeColor(~bg.color.red, ~bg.color.green, ~bg.color.blue, bg.color.alpha);
             bg = &revbg;
         }
     }
 
     if ((base.mode & flint.ATTR_BOLD_FAINT) == flint.ATTR_FAINT) {
-        colfg.red = fg.color.red / 2;
-        colfg.green = fg.color.green / 2;
-        colfg.blue = fg.color.blue / 2;
-        colfg.alpha = fg.color.alpha;
-        _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &colfg, &revfg);
+        revfg = makeColor(fg.color.red / 2, fg.color.green / 2, fg.color.blue / 2, fg.color.alpha);
         fg = &revfg;
     }
 
@@ -1306,14 +1438,13 @@ fn xdrawglyphfontspecs(specs: [*]const c.XftGlyphFontSpec, base_in: Glyph, len: 
 
     const bpx = config.borderpx;
     if ((dmode & flint.DRAW_BG) != 0) {
-        if (x == 0) {
-            xclear(0, if (y == 0) 0 else winy, bpx, winy + win.ch +
-                (if (winy + win.ch >= bpx + win.th) win.h else 0));
+        if (bpx > 0 and x == 0) {
+            xclear(0, if (y == 0) 0 else winy, bpx, if (winy + win.ch >= bpx + win.th) win.h else (winy + win.ch));
         }
         if (winx + width >= bpx + win.tw) {
             xclear(winx + width, if (y == 0) 0 else winy, win.w, if (winy + win.ch >= bpx + win.th) win.h else (winy + win.ch));
         }
-        if (y == 0)
+        if (bpx > 0 and y == 0)
             xclear(winx, 0, winx + width, bpx);
         if (winy + win.ch >= bpx + win.th)
             xclear(winx, winy + win.ch, winx + width, win.h);
@@ -1323,7 +1454,10 @@ fn xdrawglyphfontspecs(specs: [*]const c.XftGlyphFontSpec, base_in: Glyph, len: 
 
     if ((dmode & flint.DRAW_FG) != 0) {
         if ((base.mode & flint.ATTR_BOXDRAW) != 0) {
-            boxdraw.drawboxes(BoxPainter{ .fg = fg, .bg = bg }, winx, winy, @divTrunc(width, len), win.ch, specs, len);
+            damage.add(winy, winy + win.ch);
+            var bp = BoxPainter{ .fg = fg, .bg = bg };
+            boxdraw.drawboxes(&bp, winx, winy, @divTrunc(width, len), win.ch, specs, len);
+            bp.flush();
         } else {
             damage.add(winy, winy + win.ch);
             c.XftDrawGlyphFontSpec(xw.draw, fg, specs, len);
@@ -1341,20 +1475,35 @@ fn xdrawglyphfontspecs(specs: [*]const c.XftGlyphFontSpec, base_in: Glyph, len: 
 const BoxPainter = struct {
     fg: *c.XftColor,
     bg: *c.XftColor,
+    rects: [256]c.XRectangle = undefined,
+    nrects: usize = 0,
 
-    pub fn rect(p: BoxPainter, x: i32, y: i32, w: i32, h: i32) void {
-        drawrect(p.fg, x, y, w, h);
+    pub fn flush(p: *BoxPainter) void {
+        if (p.nrects == 0) return;
+        c.XRenderFillRectangles(xw.dpy, c.PictOpSrc, c.XftDrawPicture(xw.draw), &p.fg.color, &p.rects, @intCast(p.nrects));
+        p.nrects = 0;
     }
 
-    pub fn shade(p: BoxPainter, x: i32, y: i32, w: i32, h: i32, d: i32) void {
-        var xfc: c.XftColor = undefined;
-        var xrc: c.XRenderColor = .{ .alpha = 0xffff };
-        xrc.red = @intCast(@divTrunc(@as(i32, p.fg.color.red) * d + @as(i32, p.bg.color.red) * (4 - d) + 2, 4));
-        xrc.green = @intCast(@divTrunc(@as(i32, p.fg.color.green) * d + @as(i32, p.bg.color.green) * (4 - d) + 2, 4));
-        xrc.blue = @intCast(@divTrunc(@as(i32, p.fg.color.blue) * d + @as(i32, p.bg.color.blue) * (4 - d) + 2, 4));
-        _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &xrc, &xfc);
-        drawrect(&xfc, x, y, w, h);
-        c.XftColorFree(xw.dpy, xw.vis, xw.cmap, &xfc);
+    pub fn rect(p: *BoxPainter, x: i32, y: i32, w: i32, h: i32) void {
+        if (w <= 0 or h <= 0) return;
+        if (p.nrects == p.rects.len) p.flush();
+        p.rects[p.nrects] = .{
+            .x = @intCast(x),
+            .y = @intCast(y),
+            .width = @intCast(w),
+            .height = @intCast(h),
+        };
+        p.nrects += 1;
+    }
+
+    pub fn shade(p: *BoxPainter, x: i32, y: i32, w: i32, h: i32, d: i32) void {
+        if (w <= 0 or h <= 0) return;
+        p.flush();
+        const r: u16 = @intCast(@divTrunc(@as(i32, p.fg.color.red) * d + @as(i32, p.bg.color.red) * (4 - d) + 2, 4));
+        const g: u16 = @intCast(@divTrunc(@as(i32, p.fg.color.green) * d + @as(i32, p.bg.color.green) * (4 - d) + 2, 4));
+        const b: u16 = @intCast(@divTrunc(@as(i32, p.fg.color.blue) * d + @as(i32, p.bg.color.blue) * (4 - d) + 2, 4));
+        const xfc = makeColor(r, g, b, 0xffff);
+        c.XftDrawRect(xw.draw, &xfc, x, y, @bitCast(w), @bitCast(h));
     }
 };
 
@@ -1372,7 +1521,11 @@ pub fn xdrawcursor(cx: i32, cy: i32, g_in: Glyph, ox: i32, oy: i32, og_in: Glyph
 
     if (flint.selected(ox, oy)) og.mode ^= flint.ATTR_REVERSE;
 
-    xdrawline(line, 0, oy, len);
+    if ((og.mode & (flint.ATTR_LIGA | flint.ATTR_WIDE | flint.ATTR_WDUMMY)) != 0) {
+        xdrawline(line, 0, oy, len);
+    } else {
+        xdrawglyph(og, ox, oy);
+    }
 
     if (isSet(MODE_HIDE) or !isSet(MODE_FOCUSED)) return;
 
@@ -1507,12 +1660,18 @@ pub fn xtextarea() Size {
 }
 
 pub fn xcreateimage(pixels: [*]u32, w: u32, h: u32) ?ImageHandle {
-    const fmt = c.XRenderFindStandardFormat(xw.dpy, c.PictStandardARGB32);
-    if (fmt == null) return null;
+    const fmt = xw.argb32_fmt orelse blk: {
+        const f = c.XRenderFindStandardFormat(xw.dpy, c.PictStandardARGB32) orelse return null;
+        xw.argb32_fmt = f;
+        break :blk f;
+    };
 
     const pixmap = c.XCreatePixmap(xw.dpy, xw.win, w, h, 32);
-    const gc = c.XCreateGC(xw.dpy, pixmap, 0, null);
-    defer _ = c.XFreeGC(xw.dpy, gc);
+    const gc = xw.img_gc orelse blk: {
+        const g = c.XCreateGC(xw.dpy, pixmap, 0, null);
+        xw.img_gc = g;
+        break :blk g;
+    };
 
     const img = c.XCreateImage(xw.dpy, null, 32, c.ZPixmap, 0, @ptrCast(pixels), w, h, 32, @intCast(w * 4));
     if (img == null) {
@@ -1561,12 +1720,12 @@ pub fn xdrawimage(h: ImageHandle, w: i32, hgt: i32, px: i32, py: i32) void {
 }
 
 pub fn xfinishdraw() void {
+    if (damage.isempty()) return;
     var bands: [be.Damage.MAX]be.Damage.Band = undefined;
     for (damage.list(win.h, &bands)) |bd| {
         _ = c.XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, 0, bd[0], @intCast(win.w), @intCast(bd[1] - bd[0]), 0, bd[0]);
     }
     damage.clear();
-    _ = c.XSetForeground(xw.dpy, dc.gc, dc.col[if (isSet(MODE_REVERSE)) config.defaultfg else config.defaultbg].pixel);
 }
 
 pub fn xximspot(x: i32, y: i32) void {
@@ -1581,9 +1740,11 @@ pub fn xximspot(x: i32, y: i32) void {
     _ = c.XFree(attr);
 }
 
-fn expose(_: *c.XEvent) void {
-    damage.setfull();
-    flint.redraw();
+fn expose(ev: *c.XEvent) void {
+    if (ev.xexpose.count == 0) {
+        expose_pending = true;
+        xev_dirty = true;
+    }
 }
 
 fn visibility(ev: *c.XEvent) void {
@@ -1672,8 +1833,10 @@ fn kpress(ev: *c.XEvent) void {
         @intCast(@max(0, c.XLookupString(e, &buf, buf.len, &ksym, null)));
 
     // Text committed by an input method has keycode 0, which has no symbol.
-    const group: c_int = @intCast((e.state >> 13) & 3);
-    const base = c.XkbKeycodeToKeysym(xw.dpy, @intCast(e.keycode), group, 0);
+    const base: c.KeySym = if (flint.kittykeyflags() != 0) blk: {
+        const group: c_int = @intCast((e.state >> 13) & 3);
+        break :blk c.XkbKeycodeToKeysym(xw.dpy, @intCast(e.keycode), group, 0);
+    } else c.NoSymbol;
     be.handlekey(ksym, base, e.state, buf[0..len], win.mode);
 }
 
@@ -1696,21 +1859,25 @@ fn cmessage(e: *c.XEvent) void {
 }
 
 fn resize(e: *c.XEvent) void {
-    if (e.xconfigure.width == win.w and e.xconfigure.height == win.h) return;
-    cresize(e.xconfigure.width, e.xconfigure.height);
+    if (e.xconfigure.width == win.w and e.xconfigure.height == win.h and !resize_pending) return;
+    pending_w = e.xconfigure.width;
+    pending_h = e.xconfigure.height;
+    resize_pending = true;
+    xev_dirty = true;
 }
 
 fn run() void {
     var ev: c.XEvent = undefined;
     var w = win.w;
     var h = win.h;
-    var rfd: c.fd_set = undefined;
     const xfd = c.XConnectionNumber(xw.dpy);
-    var seltv: c.struct_timespec = undefined;
     var now: c.struct_timespec = undefined;
     var lastblink: c.struct_timespec = .{};
     var trigger: c.struct_timespec = .{};
     const blinktimeout: f64 = @floatFromInt(config.blinktimeout);
+
+    // Spawn shell before waiting on MapNotify so shell init overlaps WM mapping
+    const ttyfd = flint.ttynew(be.opt_line, config.shell, be.opt_io, be.opt_cmd);
 
     while (true) {
         _ = c.XNextEvent(xw.dpy, &ev);
@@ -1721,43 +1888,54 @@ fn run() void {
         if (ev.type == c.MapNotify) break;
     }
 
-    const ttyfd = flint.ttynew(be.opt_line, config.shell, be.opt_io, be.opt_cmd);
     cresize(w, h);
+    ximopen(xw.dpy);
+    setIcon();
+
+    var pfds = [2]c.struct_pollfd{
+        .{ .fd = ttyfd, .events = c.POLLIN, .revents = 0 },
+        .{ .fd = xfd, .events = c.POLLIN, .revents = 0 },
+    };
 
     var timeout: f64 = -1;
     var drawing = false;
     while (true) {
         if (be.takereload()) doreload();
 
-        flint.fdZero(&rfd);
-        flint.fdSet(ttyfd, &rfd);
-        flint.fdSet(xfd, &rfd);
-
         if (c.XPending(xw.dpy) != 0)
             timeout = 0;
 
-        seltv.tv_sec = @intFromFloat(@trunc(timeout / 1e3));
-        seltv.tv_nsec = @intFromFloat(1e6 * (timeout - 1e3 * @as(f64, @floatFromInt(seltv.tv_sec))));
-        const tv: ?*const c.struct_timespec = if (timeout >= 0) &seltv else null;
-
-        if (c.pselect(@max(xfd, ttyfd) + 1, &rfd, null, null, tv, null) < 0) {
+        const poll_ms: c_int = if (timeout < 0) -1 else @intFromFloat(@ceil(timeout));
+        if (c.poll(&pfds, 2, poll_ms) < 0) {
             if (flint.errno() == c.EINTR) continue;
-            die("select failed: {s}\n", .{flint.strerr()});
+            die("poll failed: {s}\n", .{flint.strerr()});
         }
         _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
 
-        const ttyready = flint.fdIsSet(ttyfd, &rfd);
+        const ttyready = (pfds[0].revents & (c.POLLIN | c.POLLHUP)) != 0;
         if (ttyready) _ = flint.ttyread();
 
-        var xev = false;
+        xev_dirty = false;
         while (c.XPending(xw.dpy) != 0) {
-            xev = true;
             _ = c.XNextEvent(xw.dpy, &ev);
             if (c.XFilterEvent(&ev, c.None) != 0) continue;
             if (ev.type >= 0 and ev.type < c.LASTEvent) {
-                if (handler[idx(ev.type)]) |hfn| hfn(&ev);
+                if (handler[idx(ev.type)]) |hfn| {
+                    if (ev.type != c.ConfigureNotify and ev.type != c.Expose) xev_dirty = true;
+                    hfn(&ev);
+                }
             }
         }
+        if (resize_pending) {
+            resize_pending = false;
+            if (pending_w != win.w or pending_h != win.h) cresize(pending_w, pending_h);
+        }
+        if (expose_pending) {
+            expose_pending = false;
+            damage.setfull();
+            flint.redraw();
+        }
+        const xev = xev_dirty;
 
         const animating = flint.smoothstep();
         if ((ttyready or xev) and !animating) {
@@ -1798,7 +1976,6 @@ fn doreload() void {
     xunloadfonts();
     usedfont = be.opt_font orelse config.font;
     xloadfonts(usedfont, 0);
-    xloadsparefonts();
     _ = xsetcursor(@intCast(config.cursorshape));
 
     cresize(win.w, win.h);
