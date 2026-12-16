@@ -9,6 +9,29 @@ inline fn div(n: i32, dd: i32) i32 {
     return @divTrunc(n + @divTrunc(dd, 2), dd);
 }
 
+const BoxMetrics = struct {
+    s_norm: i32,
+    w2_norm: i32,
+    h2_norm: i32,
+    s_bold: i32,
+    w2_bold: i32,
+    h2_bold: i32,
+
+    fn init(w: i32, h: i32) BoxMetrics {
+        const mwh: i32 = @min(w, h);
+        const base_s: i32 = @max(1, div(mwh, 8));
+        const sb: i32 = if (mwh >= 6) @max(base_s + 1, div(3 * base_s, 2)) else base_s;
+        return .{
+            .s_norm = base_s,
+            .w2_norm = div(w - base_s, 2),
+            .h2_norm = div(h - base_s, 2),
+            .s_bold = sb,
+            .w2_bold = div(w - sb, 2),
+            .h2_bold = div(h - sb, 2),
+        };
+    }
+};
+
 pub fn isboxdraw(u: Rune) bool {
     const block = u & ~@as(Rune, 0xff);
     return (config.boxdraw and block == 0x2500 and d.boxdata[u & 0xff] != 0) or
@@ -24,19 +47,82 @@ pub fn boxdrawindex(g: *const Glyph) u16 {
 }
 
 pub fn drawboxes(pt: anytype, x0: i32, y: i32, cw: i32, ch: i32, specs: anytype, len: i32) void {
+    const ulen: usize = @intCast(@max(0, len));
+    if (ulen == 0) return;
+    const m = BoxMetrics.init(cw, ch);
     var x = x0;
     var i: usize = 0;
-    while (i < len) : (i += 1) {
-        drawbox(pt, x, y, cw, ch, @truncate(specs[i].glyph));
+    while (i < ulen) {
+        const bd: u16 = @truncate(specs[i].glyph);
+        const cat = bd & ~(d.BDB | 0xff);
+        const data: i32 = bd & 0xff;
+
+        // Coalesce horizontal runs of identical full-width horizontal boxdraw glyphs
+        if (bd == (d.BDL | d.LH) or bd == (d.BDL | d.BDB | d.LH)) {
+            var run: usize = 1;
+            while (i + run < ulen and @as(u16, @truncate(specs[i + run].glyph)) == bd) : (run += 1) {}
+            const bold = (bd & d.BDB) != 0;
+            const s = if (bold) m.s_bold else m.s_norm;
+            const h2 = if (bold) m.h2_bold else m.h2_norm;
+            const rw: i32 = @as(i32, @intCast(run)) * cw;
+            pt.rect(x, y + h2, rw, s);
+            x += rw;
+            i += run;
+            continue;
+        }
+        if (bd == (d.BDL | d.DH) or bd == (d.BDL | d.BDB | d.DH)) {
+            var run: usize = 1;
+            while (i + run < ulen and @as(u16, @truncate(specs[i + run].glyph)) == bd) : (run += 1) {}
+            const bold = (bd & d.BDB) != 0;
+            const s = if (bold) m.s_bold else m.s_norm;
+            const h2 = if (bold) m.h2_bold else m.h2_norm;
+            const rw: i32 = @as(i32, @intCast(run)) * cw;
+            pt.rect(x, y + h2 - s, rw, s);
+            pt.rect(x, y + h2 + s, rw, s);
+            x += rw;
+            i += run;
+            continue;
+        }
+        if (cat == d.BBD) {
+            var run: usize = 1;
+            while (i + run < ulen and @as(u16, @truncate(specs[i + run].glyph)) == bd) : (run += 1) {}
+            const dd = div(data * ch, 8);
+            const rw: i32 = @as(i32, @intCast(run)) * cw;
+            pt.rect(x, y + dd, rw, ch - dd);
+            x += rw;
+            i += run;
+            continue;
+        }
+        if (cat == d.BBU) {
+            var run: usize = 1;
+            while (i + run < ulen and @as(u16, @truncate(specs[i + run].glyph)) == bd) : (run += 1) {}
+            const rw: i32 = @as(i32, @intCast(run)) * cw;
+            pt.rect(x, y, rw, div(data * ch, 8));
+            x += rw;
+            i += run;
+            continue;
+        }
+        if ((bd & d.BBS) != 0) {
+            var run: usize = 1;
+            while (i + run < ulen and @as(u16, @truncate(specs[i + run].glyph)) == bd) : (run += 1) {}
+            const rw: i32 = @as(i32, @intCast(run)) * cw;
+            pt.shade(x, y, rw, ch, data);
+            x += rw;
+            i += run;
+            continue;
+        }
+
+        drawbox(pt, x, y, cw, ch, bd, m);
         x += cw;
+        i += 1;
     }
 }
 
-fn drawbox(pt: anytype, x: i32, y: i32, w: i32, h: i32, bd: u16) void {
+fn drawbox(pt: anytype, x: i32, y: i32, w: i32, h: i32, bd: u16, m: BoxMetrics) void {
     const cat = bd & ~(d.BDB | 0xff);
     const data: i32 = bd & 0xff;
     if ((bd & (d.BDL | d.BDA)) != 0) {
-        drawboxlines(pt, x, y, w, h, bd);
+        drawboxlines(pt, x, y, w, h, bd, m);
     } else if (cat == d.BBD) {
         const dd = div(data * h, 8);
         pt.rect(x, y + dd, w, h - dd);
@@ -73,13 +159,11 @@ fn drawbox(pt: anytype, x: i32, y: i32, w: i32, h: i32, bd: u16) void {
     }
 }
 
-fn drawboxlines(pt: anytype, x: i32, y: i32, w: i32, h: i32, bd: u16) void {
-    const mwh: i32 = @min(w, h);
-    const base_s: i32 = @max(1, div(mwh, 8));
-    const bold = (bd & d.BDB) != 0 and mwh >= 6;
-    const s: i32 = if (bold) @max(base_s + 1, div(3 * base_s, 2)) else base_s;
-    const w2 = div(w - s, 2);
-    const h2 = div(h - s, 2);
+fn drawboxlines(pt: anytype, x: i32, y: i32, w: i32, h: i32, bd: u16, m: BoxMetrics) void {
+    const bold = (bd & d.BDB) != 0;
+    const s = if (bold) m.s_bold else m.s_norm;
+    const w2 = if (bold) m.w2_bold else m.w2_norm;
+    const h2 = if (bold) m.h2_bold else m.h2_norm;
 
     const light = bd & (d.LL | d.LU | d.LR | d.LD);
     const double_ = bd & (d.DL | d.DU | d.DR | d.DD);

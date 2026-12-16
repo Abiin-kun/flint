@@ -6,6 +6,19 @@ const Glyph = flint.Glyph;
 
 const KEEP = std.math.maxInt(c.hb_codepoint_t);
 
+// ASCII punctuation/operator characters that can participate in programming ligatures.
+const liga_punct_mask: u128 = blk: {
+    var m: u128 = 0;
+    for ("!#$%&*+-./:<=>?@\\^|~_") |ch| {
+        m |= @as(u128, 1) << ch;
+    }
+    break :blk m;
+};
+
+inline fn isLigaPunct(u: u32) bool {
+    return u < 128 and ((liga_punct_mask >> @intCast(u)) & 1) != 0;
+}
+
 // addextra(specs, i, glyph, dx, dy) draws one more glyph in the cell of
 // specs[i], offset by (dx, dy) pixels: the combining marks of a cluster.
 pub fn Shaper(
@@ -22,7 +35,13 @@ pub fn Shaper(
         };
 
         var len: usize = 0;
+        var cap: usize = 0;
         var cache: ?[*]Match = null;
+        var last_match: ?Font = null;
+        var last_font: ?*c.hb_font_t = null;
+        var shbuf: ?*c.hb_buffer_t = null;
+        var cp_heap: ?[*]c.hb_codepoint_t = null;
+        var cp_cap: usize = 0;
 
         pub fn unload() void {
             if (cache) |cc| {
@@ -34,32 +53,89 @@ pub fn Shaper(
                 cache = null;
             }
             len = 0;
+            cap = 0;
+            last_match = null;
+            last_font = null;
+            if (shbuf) |b| {
+                c.hb_buffer_destroy(b);
+                shbuf = null;
+            }
+            if (cp_heap) |p| {
+                c.free(p);
+                cp_heap = null;
+                cp_cap = 0;
+            }
+        }
+
+        fn getbuf() *c.hb_buffer_t {
+            if (shbuf) |b| {
+                c.hb_buffer_clear_contents(b);
+                return b;
+            }
+            const b = c.hb_buffer_create() orelse flint.die("hb_buffer_create failed\n", .{});
+            shbuf = b;
+            return b;
         }
 
         fn find(match: Font) *c.hb_font_t {
+            if (last_match) |lm| {
+                if (lm == match) return last_font.?;
+            }
             if (cache) |cc| {
                 for (cc[0..len]) |m| {
-                    if (m.match == match) return m.font;
+                    if (m.match == match) {
+                        last_match = match;
+                        last_font = m.font;
+                        return m.font;
+                    }
                 }
             }
-            const cc = flint.xrealloc(Match, cache, len + 1);
-            cache = cc;
+            if (len >= cap) {
+                cap = @max(cap * 2, 8);
+                cache = flint.xrealloc(Match, cache, cap);
+            }
+            const cc = cache.?;
             const face = lockface(match);
             const font = c.hb_ft_font_create(face, null) orelse flint.die("Failed to load Harfbuzz font.", .{});
             cc[len] = .{ .match = match, .font = font };
             len += 1;
+            last_match = match;
+            last_font = font;
             return font;
+        }
+
+        fn needsShaping(string: [*]const Glyph, start: usize, length: usize) bool {
+            if (length <= 1) return false;
+            if ((string[start].mode & flint.ATTR_BOXDRAW) != 0) return false;
+            var prev_punct = false;
+            for (start..start + length) |i| {
+                const u = string[i].u;
+                if (u >= 0x80) return true;
+                const punct = isLigaPunct(u);
+                if (punct and prev_punct) return true;
+                prev_punct = punct;
+            }
+            return false;
         }
 
         pub fn transform(specs: [*]Spec, glyphs: [*]Glyph, n: usize, x: i32, y: i32) void {
             if (n == 0) return;
 
+            var cp_stack: [512]c.hb_codepoint_t = undefined;
+            const codepoints: [*]c.hb_codepoint_t = if (n <= cp_stack.len)
+                &cp_stack
+            else blk: {
+                if (n > cp_cap) {
+                    cp_cap = @max(cp_cap * 2, n);
+                    cp_heap = flint.xrealloc(c.hb_codepoint_t, cp_heap, cp_cap);
+                }
+                break :blk cp_heap.?;
+            };
+
             var start: usize = 0;
             var length: usize = 1;
             var gstart: usize = 0;
-            const codepoints: [*]c.hb_codepoint_t = @ptrCast(@alignCast(c.calloc(n, @sizeOf(c.hb_codepoint_t)) orelse
-                flint.die("calloc: {s}\n", .{flint.strerr()})));
-            defer c.free(codepoints);
+            var any_shaped = false;
 
             var i: usize = 1;
             var specidx: usize = 1;
@@ -75,7 +151,7 @@ pub fn Shaper(
                     flint.attrcmp(glyphs[gstart], glyphs[i]) or
                     flint.selected(x + xi, y) != flint.selected(x + xg, y))
                 {
-                    segment(specs[start].font, glyphs, codepoints, gstart, length);
+                    if (segment(specs[start].font, glyphs, codepoints, gstart, length)) any_shaped = true;
                     length = 1;
                     start = specidx;
                     gstart = i;
@@ -85,9 +161,20 @@ pub fn Shaper(
                 specidx += 1;
             }
 
-            segment(specs[start].font, glyphs, codepoints, gstart, length);
+            if (segment(specs[start].font, glyphs, codepoints, gstart, length)) any_shaped = true;
 
             specidx = 0;
+            if (!any_shaped) {
+                for (0..n) |g| {
+                    if ((glyphs[g].mode & flint.ATTR_WDUMMY) != 0) continue;
+                    if (glyphs[g].ext != 0 and (glyphs[g].mode & flint.ATTR_BOXDRAW) == 0) {
+                        cluster(specs, specidx, glyphs[g]);
+                    }
+                    specidx += 1;
+                }
+                return;
+            }
+
             for (0..n) |g| {
                 if ((glyphs[g].mode & flint.ATTR_WDUMMY) != 0) continue;
                 if (glyphs[g].ext != 0 and (glyphs[g].mode & flint.ATTR_BOXDRAW) == 0) {
@@ -117,8 +204,7 @@ pub fn Shaper(
             for (1..n) |i| runes[i] = extra[i - 1];
 
             const font = find(specs[specidx].font);
-            const buffer = c.hb_buffer_create();
-            defer c.hb_buffer_destroy(buffer);
+            const buffer = getbuf();
             c.hb_buffer_add_codepoints(buffer, &runes, @intCast(n), 0, @intCast(n));
             c.hb_buffer_set_direction(buffer, c.HB_DIRECTION_LTR);
             c.hb_buffer_guess_segment_properties(buffer);
@@ -147,17 +233,26 @@ pub fn Shaper(
             }
         }
 
-        fn segment(font_in: Font, string: [*]const Glyph, codepoints: [*]c.hb_codepoint_t, start: usize, length: usize) void {
-            const font = find(font_in);
+        fn segment(font_in: Font, string: [*]const Glyph, codepoints: [*]c.hb_codepoint_t, start: usize, length: usize) bool {
+            if (!needsShaping(string, start, length)) {
+                @memset(codepoints[start .. start + length], KEEP);
+                return false;
+            }
 
-            const buffer = c.hb_buffer_create();
-            defer c.hb_buffer_destroy(buffer);
+            const font = find(font_in);
+            const buffer = getbuf();
             c.hb_buffer_set_direction(buffer, c.HB_DIRECTION_LTR);
 
-            for (start..start + length) |i| {
-                var rune: c.hb_codepoint_t = string[i].u;
-                if ((string[i].mode & flint.ATTR_WDUMMY) != 0) rune = 0x0020;
-                c.hb_buffer_add_codepoints(buffer, &rune, 1, 0, 1);
+            var runes: [512]c.hb_codepoint_t = undefined;
+            var off: usize = 0;
+            while (off < length) {
+                const chunk = @min(length - off, runes.len);
+                for (0..chunk) |k| {
+                    const g = string[start + off + k];
+                    runes[k] = if ((g.mode & flint.ATTR_WDUMMY) != 0) 0x0020 else g.u;
+                }
+                c.hb_buffer_add_codepoints(buffer, &runes, @intCast(chunk), 0, @intCast(chunk));
+                off += chunk;
             }
 
             c.hb_shape(font, buffer, null, 0);
@@ -168,6 +263,7 @@ pub fn Shaper(
             for (0..length) |i| {
                 codepoints[start + i] = if (i < count) info[i].codepoint else KEEP;
             }
+            return true;
         }
     };
 }
