@@ -36,7 +36,7 @@
 #include <hb.h>
 #include <hb-ft.h>
 
-#include <gd.h>
+#include <png.h>
 #include <zlib.h>
 
 #ifdef FLINT_WAYLAND

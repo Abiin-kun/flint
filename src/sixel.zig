@@ -87,7 +87,7 @@ const Decoder = struct {
             d.overflow = true;
             return false;
         }
-        const nw: usize = @min(MAX_DIM, @max(w, d.stride, 64));
+        const nw: usize = @min(MAX_DIM, @max(w, d.stride * 2, 64));
         const nh: usize = @min(MAX_DIM, @max(h, d.rows * 2, 64));
         if (nw * nh > MAX_PIXELS) {
             d.overflow = true;
@@ -107,21 +107,31 @@ const Decoder = struct {
         return true;
     }
 
-    fn put(d: *Decoder, bits: u8, rep: usize) void {
+    inline fn put(d: *Decoder, bits: u8, rep: usize) void {
         if (bits != 0) {
-            var top: usize = 5;
-            while ((bits >> @intCast(top)) & 1 == 0) top -= 1;
+            const top: usize = 7 - @as(usize, @clz(bits));
             if (!d.ensure(d.x + rep, d.y + top + 1)) return;
-            const px = d.pix.?;
-            for (0..6) |b| {
-                if ((bits >> @intCast(b)) & 1 == 0) continue;
-                const row = px[(d.y + b) * d.stride ..];
-                @memset(row[d.x .. d.x + rep], d.color);
+            const stride = d.stride;
+            const col = d.color;
+            var row = d.pix.? + d.y * stride + d.x;
+            if (rep == 1) {
+                var m = bits;
+                while (m != 0) {
+                    if ((m & 1) != 0) row[0] = col;
+                    m >>= 1;
+                    row += stride;
+                }
+            } else {
+                var m = bits;
+                while (m != 0) {
+                    if ((m & 1) != 0) @memset(row[0..rep], col);
+                    m >>= 1;
+                    row += stride;
+                }
             }
             d.height = @max(d.height, d.y + top + 1);
         }
         d.x += rep;
-        d.width = @max(d.width, @min(d.x, MAX_DIM));
     }
 };
 
@@ -153,7 +163,7 @@ fn params(data: []const u8, i: *usize, out: []u32) usize {
 pub fn decode(data: []const u8, transparent: bool) ?Image {
     var d = Decoder{ .palette = undefined, .color = default_palette[0] };
     @memcpy(d.palette[0..16], &default_palette);
-    for (16..256) |i| d.palette[i] = rgb(0, 0, 0);
+    @memset(d.palette[16..256], rgb(0, 0, 0));
     d.color = d.palette[0];
 
     var rw: usize = 0;
@@ -195,8 +205,12 @@ pub fn decode(data: []const u8, transparent: bool) ?Image {
                     i += 1;
                 }
             },
-            '$' => d.x = 0,
+            '$' => {
+                d.width = @max(d.width, @min(d.x, MAX_DIM));
+                d.x = 0;
+            },
             '-' => {
+                d.width = @max(d.width, @min(d.x, MAX_DIM));
                 d.x = 0;
                 d.y += 6;
                 if (d.y >= MAX_DIM) d.overflow = true;
@@ -205,6 +219,7 @@ pub fn decode(data: []const u8, transparent: bool) ?Image {
             else => {},
         }
     }
+    d.width = @max(d.width, @min(d.x, MAX_DIM));
 
     const w = @max(d.width, rw);
     const h = @max(d.height, rh);
@@ -213,14 +228,30 @@ pub fn decode(data: []const u8, transparent: bool) ?Image {
         return null;
     }
     const pix = d.pix.?;
-    defer c.free(pix);
 
-    const out: [*]u32 = @ptrCast(@alignCast(c.malloc(w * h * @sizeOf(u32)) orelse return null));
+    if (d.stride == w) {
+        if (!transparent) {
+            const bg = d.palette[0];
+            for (pix[0 .. w * h]) |*px| {
+                if (px.* == 0) px.* = bg;
+            }
+        }
+        return .{ .pixels = pix, .width = @intCast(w), .height = @intCast(h) };
+    }
+
     const bg = if (transparent) 0 else d.palette[0];
     for (0..h) |r| {
         const srow = pix[r * d.stride ..][0..w];
-        const drow = out[r * w ..][0..w];
-        for (srow, drow) |s, *o| o.* = if (s == 0) bg else s;
+        const drow = pix[r * w ..][0..w];
+        if (transparent) {
+            if (r > 0) std.mem.copyForwards(u32, drow, srow);
+        } else {
+            for (0..w) |col_i| {
+                const s = srow[col_i];
+                drow[col_i] = if (s == 0) bg else s;
+            }
+        }
     }
-    return .{ .pixels = out, .width = @intCast(w), .height = @intCast(h) };
+    const shrunk: [*]u32 = if (c.realloc(pix, w * h * @sizeOf(u32))) |p| @ptrCast(@alignCast(p)) else pix;
+    return .{ .pixels = shrunk, .width = @intCast(w), .height = @intCast(h) };
 }

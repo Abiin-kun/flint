@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    for ([_][]const u8{ "x11", "xrender", "xft", "fontconfig", "freetype2", "harfbuzz", "gdlib", "zlib" }) |lib| {
+    for ([_][]const u8{ "x11", "xrender", "xft", "fontconfig", "freetype2", "harfbuzz", "libpng", "zlib" }) |lib| {
         translate_c.linkSystemLibrary(lib, .{});
     }
 
@@ -58,11 +58,13 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "icon", icon);
     options.addOption(bool, "wayland", wayland);
 
+    const is_release = optimize != .debug;
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .strip = is_release,
         .imports = &.{
             .{ .name = "c", .module = c_mod },
             .{ .name = "build_options", .module = options.createModule() },
@@ -77,6 +79,8 @@ pub fn build(b: *std.Build) void {
         .name = "flint",
         .root_module = exe_mod,
     });
+    exe.lto = if (is_release) .thin else .none;
+    exe.link_gc_sections = true;
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run flint");
