@@ -51,7 +51,10 @@ inline fn isSet(flag: u32) bool {
 const ShmBuf = struct {
     wlbuf: ?*c.struct_wl_buffer = null,
     data: ?[*]u8 = null,
+    surf: ?*c.cairo_surface_t = null,
+    cr: ?*c.cairo_t = null,
     size: usize = 0,
+    stride: usize = 0,
     w: i32 = 0,
     h: i32 = 0,
     busy: bool = false,
@@ -91,13 +94,17 @@ var closed = false;
 var wakeup = false;
 var pending_w: i32 = 0;
 var pending_h: i32 = 0;
+var needs_resize = false;
 
-var buffers: [3]ShmBuf = .{ .{}, .{}, .{} };
+var buffers: [2]ShmBuf = .{ .{}, .{} };
+var active_buf: ?*ShmBuf = null;
+var last_buf: ?*ShmBuf = null;
 var shm_counter: u32 = 0;
 
 var cursor_theme: ?*c.struct_wl_cursor_theme = null;
 var cursor_image: ?*c.struct_wl_cursor_image = null;
 var cursor_surface: ?*c.struct_wl_surface = null;
+var cursor_loaded = false;
 
 var last_serial: u32 = 0;
 
@@ -105,6 +112,9 @@ var xkb_ctx: ?*c.struct_xkb_context = null;
 var xkb_keymap: ?*c.struct_xkb_keymap = null;
 var xkb_state: ?*c.struct_xkb_state = null;
 var compose_state: ?*c.struct_xkb_compose_state = null;
+var compose_inited = false;
+var mod_indices: [modnames.len]c.xkb_mod_index_t = @splat(c.XKB_MOD_INVALID);
+var cached_modmask: u32 = 0;
 
 var repeat_fd: c_int = -1;
 var repeat_rate: i32 = 25;
@@ -259,8 +269,21 @@ fn truecolor(v: u32) Color {
 }
 
 var pending: be.Damage = .{ .full = true };
-var canvas: ?*c.cairo_surface_t = null;
 var cr: ?*c.cairo_t = null;
+var last_sf: ?*c.cairo_scaled_font_t = null;
+
+fn updateOpaqueRegion() void {
+    const surf = surface orelse return;
+    const comp = compositor orelse return;
+    if (config.alpha >= 1.0) {
+        const reg = c.wl_compositor_create_region(comp);
+        c.wl_region_add(reg, 0, 0, win.w, win.h);
+        c.wl_surface_set_opaque_region(surf, reg);
+        c.wl_region_destroy(reg);
+    } else {
+        c.wl_surface_set_opaque_region(surf, null);
+    }
+}
 
 fn setsource(col: *const Color) void {
     c.cairo_set_source_rgba(cr, @as(f64, @floatFromInt(col.red)) / 65535.0, @as(f64, @floatFromInt(col.green)) / 65535.0, @as(f64, @floatFromInt(col.blue)) / 65535.0, @as(f64, @floatFromInt(col.alpha)) / 65535.0);
@@ -287,17 +310,12 @@ pub fn xclearborders() void {
 }
 
 pub fn xclearwin() void {
-    if (cr == null) return;
-    xclear(0, 0, win.w, win.h);
-}
-
-fn makecanvas(w: i32, h: i32) void {
-    if (cr) |old| c.cairo_destroy(old);
-    if (canvas) |old| c.cairo_surface_destroy(old);
-    canvas = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, w, h);
-    cr = c.cairo_create(canvas);
-    pending.setfull();
-    xclearwin();
+    if (cr != null) {
+        xclear(0, 0, win.w, win.h);
+    } else {
+        pending.setfull();
+        for (&buffers) |*b| b.damage.setfull();
+    }
 }
 
 const Font = struct {
@@ -305,19 +323,30 @@ const Font = struct {
     width: i32 = 0,
     ascent: i32 = 0,
     descent: i32 = 0,
+    px: f64 = 12,
     badslant: bool = false,
     badweight: bool = false,
+    loaded: bool = false,
     sf: ?*c.cairo_scaled_font_t = null,
-    face: c.FT_Face = null,
     pattern: ?*c.FcPattern = null,
     set: [*c]c.FcFontSet = null,
+    ascii_glyphs: [128]u32 = @splat(0),
 };
 
 fn fontface(f: *Font) c.FT_Face {
-    return f.face;
+    return c.cairo_ft_scaled_font_lock_face(f.sf);
 }
 
-fn fontunface(_: *Font) void {}
+fn fontunface(f: *Font) void {
+    c.cairo_ft_scaled_font_unlock_face(f.sf);
+}
+
+inline fn fontCharIndex(f: *Font, rune: Rune) c_ulong {
+    if (rune < 128) return f.ascii_glyphs[rune];
+    const face = c.cairo_ft_scaled_font_lock_face(f.sf);
+    defer c.cairo_ft_scaled_font_unlock_face(f.sf);
+    return c.FT_Get_Char_Index(face, rune);
+}
 
 const FRC_NORMAL = 0;
 const FRC_ITALIC = 1;
@@ -331,14 +360,26 @@ const Fallback = struct {
     unicodep: Rune,
 };
 
-var ftlib: c.FT_Library = null;
+const FRC_CACHE_SIZE = 1024;
+const FRC_EMPTY: u32 = std.math.maxInt(u32);
+const FRC_TOFU: u32 = std.math.maxInt(u32) - 1;
+const FrcCacheEntry = struct {
+    rune: Rune = 0,
+    flags: i32 = 0,
+    frc_idx: u32 = FRC_EMPTY,
+    glyph: u32 = 0,
+};
+
 var dfont: Font = .{};
 var bfont: Font = .{};
 var ifont: Font = .{};
 var ibfont: Font = .{};
+var base_pattern: ?*c.FcPattern = null;
+var spare_loaded = false;
 var frc: ?[*]Fallback = null;
 var frclen: usize = 0;
 var frccap: usize = 0;
+var frc_cache: [FRC_CACHE_SIZE]FrcCacheEntry = @splat(.{});
 var usedfont: [*:0]const u8 = "";
 var usedfontsize: f64 = 0;
 var defaultfontsize: f64 = 0;
@@ -392,18 +433,9 @@ fn ensurespecs(n: usize) void {
     cglyphs = flint.xrealloc(c.cairo_glyph_t, cglyphs, n);
 }
 
-fn openmatch(f: *Font, fmatch: ?*c.FcPattern) bool {
-    var file: [*c]c.FcChar8 = null;
-    if (c.FcPatternGetString(fmatch, c.FC_FILE, 0, &file) != c.FcResultMatch) return false;
-    var index: c_int = 0;
-    _ = c.FcPatternGetInteger(fmatch, c.FC_INDEX, 0, &index);
+fn openmatch(f: *Font, fmatch: ?*c.FcPattern, measure_width: bool) bool {
     var px: f64 = 12;
     _ = c.FcPatternGetDouble(fmatch, c.FC_PIXEL_SIZE, 0, &px);
-
-    var face: c.FT_Face = null;
-    if (c.FT_New_Face(ftlib, file, index, &face) != 0) return false;
-    if (c.FT_Set_Pixel_Sizes(face, 0, @intFromFloat(@round(px))) != 0 and face.*.num_fixed_sizes > 0)
-        _ = c.FT_Select_Size(face, 0);
 
     const cface = c.cairo_ft_font_face_create_for_pattern(fmatch);
     defer c.cairo_font_face_destroy(cface);
@@ -421,11 +453,22 @@ fn openmatch(f: *Font, fmatch: ?*c.FcPattern) bool {
     const sf = c.cairo_scaled_font_create(cface, &fm, &ctm, opts);
     if (c.cairo_scaled_font_status(sf) != c.CAIRO_STATUS_SUCCESS) {
         c.cairo_scaled_font_destroy(sf);
-        _ = c.FT_Done_Face(face);
         return false;
     }
-    f.face = face;
+
+    const face = c.cairo_ft_scaled_font_lock_face(sf);
+    if (face == null) {
+        c.cairo_scaled_font_destroy(sf);
+        return false;
+    }
+    for (0..128) |ch| {
+        f.ascii_glyphs[ch] = @intCast(c.FT_Get_Char_Index(face, @intCast(ch)));
+    }
+    c.cairo_ft_scaled_font_unlock_face(sf);
+
     f.sf = sf;
+    f.px = px;
+    f.loaded = true;
 
     var fe: c.cairo_font_extents_t = undefined;
     c.cairo_scaled_font_extents(sf, &fe);
@@ -433,21 +476,22 @@ fn openmatch(f: *Font, fmatch: ?*c.FcPattern) bool {
     f.descent = @intFromFloat(@ceil(fe.descent));
     f.height = f.ascent + f.descent;
 
-    var te: c.cairo_text_extents_t = undefined;
-    c.cairo_scaled_font_text_extents(sf, config.ascii_printable, &te);
-    f.width = flint.divceil(@intFromFloat(@ceil(te.x_advance)), @intCast(config.ascii_printable.len));
+    if (measure_width) {
+        var te: c.cairo_text_extents_t = undefined;
+        c.cairo_scaled_font_text_extents(sf, config.ascii_printable, &te);
+        f.width = flint.divceil(@intFromFloat(@ceil(te.x_advance)), @intCast(config.ascii_printable.len));
+    }
     return true;
 }
 
 fn closefont(f: *Font) void {
     if (f.sf) |sf| c.cairo_scaled_font_destroy(sf);
-    if (f.face != null) _ = c.FT_Done_Face(f.face);
     if (f.pattern) |p| c.FcPatternDestroy(p);
     if (f.set != null) c.FcFontSetDestroy(f.set);
     f.* = .{};
 }
 
-fn loadfont(f: *Font, pattern: ?*c.FcPattern) bool {
+fn loadfont(f: *Font, pattern: ?*c.FcPattern, measure_width: bool) bool {
     const configured_pat = c.FcPatternDuplicate(pattern) orelse return false;
     _ = c.FcConfigSubstitute(null, configured_pat, c.FcMatchPattern);
     c.FcDefaultSubstitute(configured_pat);
@@ -458,7 +502,7 @@ fn loadfont(f: *Font, pattern: ?*c.FcPattern) bool {
         return false;
     };
     defer c.FcPatternDestroy(fmatch);
-    if (!openmatch(f, fmatch)) {
+    if (!openmatch(f, fmatch, measure_width)) {
         c.FcPatternDestroy(configured_pat);
         return false;
     }
@@ -484,7 +528,6 @@ fn parsefontpattern(fontstr: [*:0]const u8) ?*c.FcPattern {
 fn loadfonts(fontstr: [*:0]const u8, fontsize: f64) void {
     var fontval: f64 = 0;
     const pattern = parsefontpattern(fontstr) orelse die("can't open font {s}\n", .{std.mem.span(fontstr)});
-    defer c.FcPatternDestroy(pattern);
 
     if (fontsize > 1) {
         _ = c.FcPatternDel(pattern, c.FC_PIXEL_SIZE);
@@ -503,15 +546,13 @@ fn loadfonts(fontstr: [*:0]const u8, fontsize: f64) void {
         defaultfontsize = usedfontsize;
     }
 
-    if (!loadfont(&dfont, pattern)) die("can't open font {s}\n", .{std.mem.span(fontstr)});
+    if (!loadfont(&dfont, pattern, true)) {
+        c.FcPatternDestroy(pattern);
+        die("can't open font {s}\n", .{std.mem.span(fontstr)});
+    }
 
     if (usedfontsize < 0) {
-        var m: c.FcResult = undefined;
-        if (c.FcFontMatch(null, dfont.pattern, &m)) |mp| {
-            if (c.FcPatternGetDouble(mp, c.FC_PIXEL_SIZE, 0, &fontval) == c.FcResultMatch) usedfontsize = fontval;
-            c.FcPatternDestroy(mp);
-        }
-        if (usedfontsize < 0) usedfontsize = 12;
+        usedfontsize = if (dfont.px > 0) dfont.px else 12;
         if (fontsize == 0) defaultfontsize = usedfontsize;
     }
 
@@ -521,23 +562,48 @@ fn loadfonts(fontstr: [*:0]const u8, fontsize: f64) void {
     win.ch = @intFromFloat(@ceil(fh * config.chscale));
     win.cyo = @intFromFloat(@ceil(fh * (config.chscale - 1) / 2));
 
-    _ = c.FcPatternDel(pattern, c.FC_SLANT);
-    _ = c.FcPatternAddInteger(pattern, c.FC_SLANT, c.FC_SLANT_ITALIC);
-    if (!loadfont(&ifont, pattern)) die("can't open font {s}\n", .{std.mem.span(fontstr)});
+    if (base_pattern) |old| c.FcPatternDestroy(old);
+    base_pattern = pattern;
+}
 
-    _ = c.FcPatternDel(pattern, c.FC_WEIGHT);
-    _ = c.FcPatternAddInteger(pattern, c.FC_WEIGHT, c.FC_WEIGHT_BOLD);
-    if (!loadfont(&ibfont, pattern)) die("can't open font {s}\n", .{std.mem.span(fontstr)});
-
-    _ = c.FcPatternDel(pattern, c.FC_SLANT);
-    _ = c.FcPatternAddInteger(pattern, c.FC_SLANT, c.FC_SLANT_ROMAN);
-    if (!loadfont(&bfont, pattern)) die("can't open font {s}\n", .{std.mem.span(fontstr)});
+fn ensureVariant(kind: i32) *Font {
+    const target: *Font = switch (kind) {
+        FRC_ITALIC => &ifont,
+        FRC_BOLD => &bfont,
+        FRC_ITALICBOLD => &ibfont,
+        else => return &dfont,
+    };
+    if (target.loaded) return target;
+    const bp = base_pattern orelse return &dfont;
+    const pat = c.FcPatternDuplicate(bp) orelse return &dfont;
+    defer c.FcPatternDestroy(pat);
+    switch (kind) {
+        FRC_ITALIC => {
+            _ = c.FcPatternDel(pat, c.FC_SLANT);
+            _ = c.FcPatternAddInteger(pat, c.FC_SLANT, c.FC_SLANT_ITALIC);
+        },
+        FRC_BOLD => {
+            _ = c.FcPatternDel(pat, c.FC_WEIGHT);
+            _ = c.FcPatternAddInteger(pat, c.FC_WEIGHT, c.FC_WEIGHT_BOLD);
+            _ = c.FcPatternDel(pat, c.FC_SLANT);
+            _ = c.FcPatternAddInteger(pat, c.FC_SLANT, c.FC_SLANT_ROMAN);
+        },
+        FRC_ITALICBOLD => {
+            _ = c.FcPatternDel(pat, c.FC_SLANT);
+            _ = c.FcPatternAddInteger(pat, c.FC_SLANT, c.FC_SLANT_ITALIC);
+            _ = c.FcPatternDel(pat, c.FC_WEIGHT);
+            _ = c.FcPatternAddInteger(pat, c.FC_WEIGHT, c.FC_WEIGHT_BOLD);
+        },
+        else => {},
+    }
+    if (!loadfont(target, pat, false)) return &dfont;
+    return target;
 }
 
 fn addfallback(fmatch: ?*c.FcPattern, flags: i32, unicodep: Rune) ?usize {
     const f = flint.xmalloc(Font, 1);
     f[0] = .{};
-    if (!openmatch(&f[0], fmatch)) {
+    if (!openmatch(&f[0], fmatch, false)) {
         c.free(f);
         return null;
     }
@@ -553,9 +619,13 @@ fn addfallback(fmatch: ?*c.FcPattern, flags: i32, unicodep: Rune) ?usize {
 const SpareVariant = struct { slant: ?c_int, weight: ?c_int, flags: i32 };
 
 fn loadsparefonts() void {
+    if (spare_loaded) return;
+    spare_loaded = true;
     var fontval: f64 = 0;
+    const primary = std.mem.span(usedfont);
     for (config.font2) |fp| {
-        const pattern = parsefontpattern(fp) orelse die("can't open spare font {s}\n", .{std.mem.span(fp)});
+        if (std.mem.eql(u8, std.mem.span(fp), primary)) continue;
+        const pattern = parsefontpattern(fp) orelse continue;
         defer c.FcPatternDestroy(pattern);
         if (defaultfontsize > 0) {
             const sizeshift = usedfontsize - defaultfontsize;
@@ -586,9 +656,9 @@ fn loadsparefonts() void {
                 _ = c.FcPatternAddInteger(pattern, c.FC_WEIGHT, wt);
             }
             var result: c.FcResult = undefined;
-            const fmatch = c.FcFontMatch(null, pattern, &result) orelse die("can't open spare font {s}\n", .{std.mem.span(fp)});
+            const fmatch = c.FcFontMatch(null, pattern, &result) orelse continue;
             defer c.FcPatternDestroy(fmatch);
-            _ = addfallback(fmatch, v.flags, 0) orelse die("can't open spare font {s}\n", .{std.mem.span(fp)});
+            _ = addfallback(fmatch, v.flags, 0);
         }
     }
 }
@@ -600,6 +670,13 @@ fn unloadfonts() void {
         const f = frc.?[frclen].font;
         closefont(f);
         c.free(f);
+    }
+    frc_cache = @splat(.{});
+    spare_loaded = false;
+    last_sf = null;
+    if (base_pattern) |bp| {
+        c.FcPatternDestroy(bp);
+        base_pattern = null;
     }
     closefont(&dfont);
     closefont(&bfont);
@@ -632,13 +709,13 @@ fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32
             frcflags = FRC_NORMAL;
             runewidth = @as(f64, @floatFromInt(win.cw)) * (if ((mode & flint.ATTR_WIDE) != 0) @as(f64, 2.0) else 1.0);
             if ((mode & flint.ATTR_ITALIC) != 0 and (mode & flint.ATTR_BOLD) != 0) {
-                font = &ibfont;
+                font = ensureVariant(FRC_ITALICBOLD);
                 frcflags = FRC_ITALICBOLD;
             } else if ((mode & flint.ATTR_ITALIC) != 0) {
-                font = &ifont;
+                font = ensureVariant(FRC_ITALIC);
                 frcflags = FRC_ITALIC;
             } else if ((mode & flint.ATTR_BOLD) != 0) {
-                font = &bfont;
+                font = ensureVariant(FRC_BOLD);
                 frcflags = FRC_BOLD;
             }
             yp = winy + @as(f64, @floatFromInt(font.ascent + win.cyo));
@@ -652,7 +729,7 @@ fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32
         if ((mode & flint.ATTR_BOXDRAW) != 0) {
             glyphidx = boxdraw.boxdrawindex(&glyphs[i]);
         } else if (!color) {
-            glyphidx = c.FT_Get_Char_Index(font.face, rune);
+            glyphidx = fontCharIndex(font, rune);
         }
         if (glyphidx != 0) {
             specs[numspecs] = .{ .font = font, .glyph = glyphidx, .x = xp, .y = yp };
@@ -661,12 +738,27 @@ fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32
             continue;
         }
 
+        const slot = ((rune *% 2654435761) ^ @as(u32, @bitCast(flags))) & (FRC_CACHE_SIZE - 1);
+        const ce = &frc_cache[slot];
+        if (ce.frc_idx != FRC_EMPTY and ce.rune == rune and ce.flags == flags) {
+            if (ce.frc_idx == FRC_TOFU) {
+                specs[numspecs] = .{ .font = font, .glyph = 0, .x = xp, .y = yp };
+            } else {
+                specs[numspecs] = .{ .font = frc.?[ce.frc_idx].font, .glyph = ce.glyph, .x = xp, .y = yp };
+            }
+            xp += runewidth;
+            numspecs += 1;
+            continue;
+        }
+
+        if (!spare_loaded) loadsparefonts();
+
         var f: usize = 0;
         while (f < frclen) : (f += 1) {
             const fe = &frc.?[f];
-            glyphidx = c.FT_Get_Char_Index(fe.font.face, rune);
-            if (glyphidx != 0 and fe.flags == flags) break;
-            if (glyphidx == 0 and fe.flags == flags and fe.unicodep == rune) break;
+            if (fe.flags != flags) continue;
+            glyphidx = fontCharIndex(fe.font, rune);
+            if (glyphidx != 0) break;
         }
 
         if (f >= frclen) {
@@ -688,8 +780,16 @@ fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32
             if (fontpattern) |fp| c.FcPatternDestroy(fp);
             if (added) |a| {
                 f = a;
-                glyphidx = c.FT_Get_Char_Index(frc.?[f].font.face, rune);
+                glyphidx = fontCharIndex(frc.?[f].font, rune);
+                if (glyphidx == 0) {
+                    ce.* = .{ .rune = rune, .flags = flags, .frc_idx = FRC_TOFU, .glyph = 0 };
+                    specs[numspecs] = .{ .font = font, .glyph = 0, .x = xp, .y = yp };
+                    xp += runewidth;
+                    numspecs += 1;
+                    continue;
+                }
             } else {
+                ce.* = .{ .rune = rune, .flags = flags, .frc_idx = FRC_TOFU, .glyph = 0 };
                 specs[numspecs] = .{ .font = font, .glyph = 0, .x = xp, .y = yp };
                 xp += runewidth;
                 numspecs += 1;
@@ -697,6 +797,7 @@ fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32
             }
         }
 
+        ce.* = .{ .rune = rune, .flags = flags, .frc_idx = @intCast(f), .glyph = @intCast(glyphidx) };
         specs[numspecs] = .{ .font = frc.?[f].font, .glyph = glyphidx, .x = xp, .y = yp };
         xp += runewidth;
         numspecs += 1;
@@ -709,18 +810,45 @@ fn makeglyphfontspecs(specs: [*]Spec, glyphs: [*]Glyph, len: i32, x: i32, y: i32
 const BoxPainter = struct {
     fg: *const Color,
     bg: *const Color,
+    has_rects: bool = false,
 
-    pub fn rect(p: BoxPainter, x: i32, y: i32, w: i32, h: i32) void {
-        fillrect(p.fg, x, y, w, h);
+    pub fn begin(p: *BoxPainter) void {
+        c.cairo_set_operator(cr, c.CAIRO_OPERATOR_SOURCE);
+        setsource(p.fg);
     }
 
-    pub fn shade(p: BoxPainter, x: i32, y: i32, w: i32, h: i32, d: i32) void {
+    pub fn flush(p: *BoxPainter) void {
+        if (p.has_rects) {
+            c.cairo_fill(cr);
+            p.has_rects = false;
+        }
+    }
+
+    pub fn end(p: *BoxPainter) void {
+        p.flush();
+        c.cairo_set_operator(cr, c.CAIRO_OPERATOR_OVER);
+    }
+
+    pub fn rect(p: *BoxPainter, x: i32, y: i32, w: i32, h: i32) void {
+        if (w <= 0 or h <= 0) return;
+        pending.add(y, y + h);
+        c.cairo_rectangle(cr, @floatFromInt(x), @floatFromInt(y), @floatFromInt(w), @floatFromInt(h));
+        p.has_rects = true;
+    }
+
+    pub fn shade(p: *BoxPainter, x: i32, y: i32, w: i32, h: i32, d: i32) void {
+        if (w <= 0 or h <= 0) return;
+        p.flush();
+        pending.add(y, y + h);
         const col = Color{
             .red = @intCast(@divTrunc(@as(i32, p.fg.red) * d + @as(i32, p.bg.red) * (4 - d) + 2, 4)),
             .green = @intCast(@divTrunc(@as(i32, p.fg.green) * d + @as(i32, p.bg.green) * (4 - d) + 2, 4)),
             .blue = @intCast(@divTrunc(@as(i32, p.fg.blue) * d + @as(i32, p.bg.blue) * (4 - d) + 2, 4)),
         };
-        fillrect(&col, x, y, w, h);
+        setsource(&col);
+        c.cairo_rectangle(cr, @floatFromInt(x), @floatFromInt(y), @floatFromInt(w), @floatFromInt(h));
+        c.cairo_fill(cr);
+        setsource(p.fg);
     }
 };
 
@@ -736,7 +864,10 @@ fn showglyphs(specs: [*]const Spec, len: usize, fg: *const Color) void {
             const s = specs[i + n];
             glyphs[n] = .{ .index = s.glyph, .x = s.x, .y = s.y };
         }
-        c.cairo_set_scaled_font(cr, font.sf);
+        if (last_sf != font.sf) {
+            c.cairo_set_scaled_font(cr, font.sf);
+            last_sf = font.sf;
+        }
         c.cairo_show_glyphs(cr, glyphs, @intCast(n));
         i += n;
     }
@@ -785,21 +916,23 @@ fn drawglyphfontspecs(specs: [*]const Spec, base_in: Glyph, len: i32, x: i32, y:
 
     const bpx = config.borderpx;
     if ((dmode & flint.DRAW_BG) != 0) {
-        if (x == 0) {
-            xclear(0, if (y == 0) 0 else winy, bpx, winy + win.ch +
-                (if (winy + win.ch >= bpx + win.th) win.h else 0));
+        if (bpx > 0 and x == 0) {
+            xclear(0, if (y == 0) 0 else winy, bpx, if (winy + win.ch >= bpx + win.th) win.h else (winy + win.ch));
         }
-        if (winx + width >= bpx + win.tw) {
+        if (winx + width >= bpx + win.tw and winx + width < win.w) {
             xclear(winx + width, if (y == 0) 0 else winy, win.w, if (winy + win.ch >= bpx + win.th) win.h else (winy + win.ch));
         }
-        if (y == 0) xclear(winx, 0, winx + width, bpx);
-        if (winy + win.ch >= bpx + win.th) xclear(winx, winy + win.ch, winx + width, win.h);
+        if (bpx > 0 and y == 0) xclear(winx, 0, winx + width, bpx);
+        if (winy + win.ch >= bpx + win.th and winy + win.ch < win.h) xclear(winx, winy + win.ch, winx + width, win.h);
         fillrect(&bg, winx, winy, width, win.ch);
     }
 
     if ((dmode & flint.DRAW_FG) != 0) {
         if ((base.mode & flint.ATTR_BOXDRAW) != 0) {
-            boxdraw.drawboxes(BoxPainter{ .fg = &fg, .bg = &bg }, winx, winy, @divTrunc(width, len), win.ch, specs, len);
+            var bp = BoxPainter{ .fg = &fg, .bg = &bg };
+            bp.begin();
+            boxdraw.drawboxes(&bp, winx, winy, @divTrunc(width, len), win.ch, specs, len);
+            bp.end();
         } else {
             pending.add(winy, winy + win.ch);
             showglyphs(specs, idx(len), &fg);
@@ -863,7 +996,13 @@ pub fn xdrawcursor(cx: i32, cy: i32, g_in: Glyph, ox: i32, oy: i32, og_in: Glyph
     var g = g_in;
     var og = og_in;
     if (flint.selected(ox, oy)) og.mode ^= flint.ATTR_REVERSE;
-    xdrawline(line, 0, oy, len);
+    if ((og.mode & (flint.ATTR_WIDE | flint.ATTR_WDUMMY)) == 0 and
+        (ox >= len or (line[idx(ox)].mode & flint.ATTR_LIGA) == 0))
+    {
+        drawglyph(og, ox, oy);
+    } else {
+        xdrawline(line, 0, oy, len);
+    }
     if (isSet(MODE_HIDE) or !isSet(MODE_FOCUSED)) return;
 
     g.mode &= flint.ATTR_BOLD | flint.ATTR_ITALIC | flint.ATTR_UNDERLINE | flint.ATTR_STRUCK | flint.ATTR_WIDE | flint.ATTR_BOXDRAW;
@@ -903,7 +1042,34 @@ pub fn xdrawcursor(cx: i32, cy: i32, g_in: Glyph, ox: i32, oy: i32, og_in: Glyph
 }
 
 pub fn xstartdraw() bool {
-    return configured and isSet(MODE_VISIBLE) and cr != null;
+    if (!configured or !isSet(MODE_VISIBLE)) return false;
+    if (active_buf == null) {
+        const b = getbuf() orelse {
+            need_present = true;
+            return false;
+        };
+        active_buf = b;
+        cr = b.cr;
+        last_sf = null;
+        if (last_buf) |prev| {
+            if (prev != b and prev.w == b.w and prev.h == b.h and prev.data != null and !b.damage.isempty()) {
+                var bands: [be.Damage.MAX]be.Damage.Band = undefined;
+                for (b.damage.list(win.h, &bands)) |bd| {
+                    const off = idx(bd[0]) * b.stride;
+                    const end = idx(bd[1]) * b.stride;
+                    @memcpy(b.data.?[off..end], prev.data.?[off..end]);
+                }
+                b.damage.clear();
+            } else if (b.damage.full) {
+                xclear(0, 0, win.w, win.h);
+                b.damage.clear();
+            }
+        } else if (b.damage.full) {
+            xclear(0, 0, win.w, win.h);
+            b.damage.clear();
+        }
+    }
+    return cr != null;
 }
 
 pub fn xcellsize() be.Size {
@@ -956,12 +1122,30 @@ pub fn xdrawimage(h: be.ImageHandle, w: i32, hgt: i32, px: i32, py: i32) void {
 fn bufrelease(data: ?*anyopaque, _: ?*c.struct_wl_buffer) callconv(.c) void {
     const b: *ShmBuf = @ptrCast(@alignCast(data.?));
     b.busy = false;
-    if (b.stale) destroybuf(b);
+    if (b.stale) {
+        if (last_buf == b) last_buf = null;
+        destroybuf(b);
+    }
+    if (need_present) {
+        if (active_buf != null and frame_cb == null) {
+            present();
+        } else {
+            wakeup = true;
+        }
+    }
 }
 
 const buffer_listener = c.struct_wl_buffer_listener{ .release = bufrelease };
 
 fn destroybuf(b: *ShmBuf) void {
+    if (active_buf == b) {
+        active_buf = null;
+        cr = null;
+        last_sf = null;
+    }
+    if (last_buf == b) last_buf = null;
+    if (b.cr) |bcr| c.cairo_destroy(bcr);
+    if (b.surf) |s| c.cairo_surface_destroy(s);
     if (b.wlbuf) |wb| c.wl_buffer_destroy(wb);
     if (b.data) |d| _ = c.munmap(d, b.size);
     b.* = .{};
@@ -970,20 +1154,40 @@ fn destroybuf(b: *ShmBuf) void {
 fn createbuf(b: *ShmBuf, w: i32, h: i32) bool {
     const stride = c.cairo_format_stride_for_width(c.CAIRO_FORMAT_ARGB32, w);
     const size: usize = @intCast(stride * h);
-    var name: [64]u8 = undefined;
-    shm_counter +%= 1;
-    const n = flint.fmtZ(&name, "/flint-{d}-{d}", .{ c.getpid(), shm_counter });
-    const fd = c.shm_open(n.ptr, c.O_RDWR | c.O_CREAT | c.O_EXCL, @as(c_uint, 0o600));
-    if (fd < 0) return false;
-    _ = c.shm_unlink(n.ptr);
+    var fd: c_int = @intCast(@as(isize, @bitCast(std.os.linux.memfd_create("flint-shm", std.os.linux.MFD.CLOEXEC))));
+    if (fd < 0) {
+        var name: [64]u8 = undefined;
+        shm_counter +%= 1;
+        const n = flint.fmtZ(&name, "/flint-{d}-{d}", .{ c.getpid(), shm_counter });
+        fd = c.shm_open(n.ptr, c.O_RDWR | c.O_CREAT | c.O_EXCL, @as(c_uint, 0o600));
+        if (fd < 0) return false;
+        _ = c.shm_unlink(n.ptr);
+    }
     defer _ = c.close(fd);
     if (c.ftruncate(fd, @intCast(size)) != 0) return false;
     const mem = c.mmap(null, size, c.PROT_READ | c.PROT_WRITE, c.MAP_SHARED, fd, 0);
     if (mem == c.MAP_FAILED) return false;
+    const surf = c.cairo_image_surface_create_for_data(@ptrCast(mem), c.CAIRO_FORMAT_ARGB32, w, h, stride);
+    if (c.cairo_surface_status(surf) != c.CAIRO_STATUS_SUCCESS) {
+        c.cairo_surface_destroy(surf);
+        _ = c.munmap(mem, size);
+        return false;
+    }
+    const bcr = c.cairo_create(surf);
     const pool = c.wl_shm_create_pool(shm, fd, @intCast(size));
     const wb = c.wl_shm_pool_create_buffer(pool, 0, w, h, stride, c.WL_SHM_FORMAT_ARGB8888);
     c.wl_shm_pool_destroy(pool);
-    b.* = .{ .wlbuf = wb, .data = @ptrCast(mem), .size = size, .w = w, .h = h, .damage = .{ .full = true } };
+    b.* = .{
+        .wlbuf = wb,
+        .data = @ptrCast(mem),
+        .surf = surf,
+        .cr = bcr,
+        .size = size,
+        .stride = @intCast(stride),
+        .w = w,
+        .h = h,
+        .damage = .{ .full = true },
+    };
     _ = c.wl_buffer_add_listener(wb, &buffer_listener, b);
     return true;
 }
@@ -1003,12 +1207,13 @@ fn framedone(_: ?*anyopaque, cb: ?*c.struct_wl_callback, _: u32) callconv(.c) vo
     c.wl_callback_destroy(cb);
     frame_cb = null;
     if (need_present) present();
+    if (flint.smoothactive() or need_present) wakeup = true;
 }
 
 const frame_listener = c.struct_wl_callback_listener{ .done = framedone };
 
 fn present() void {
-    if (!configured or canvas == null) return;
+    if (!configured) return;
     if (committed and pending.isempty()) {
         need_present = false;
         return;
@@ -1017,27 +1222,18 @@ fn present() void {
         need_present = true;
         return;
     }
-    const b = getbuf() orelse {
+    const b = active_buf orelse {
         need_present = true;
         return;
     };
     need_present = false;
-    c.cairo_surface_flush(canvas);
-    const src: [*]const u8 = c.cairo_image_surface_get_data(canvas);
-    const stride: usize = @intCast(c.cairo_image_surface_get_stride(canvas));
+    c.cairo_surface_flush(b.surf);
 
-    b.damage.merge(&pending);
     for (&buffers) |*o| {
-        if (o != b and o.wlbuf != null) o.damage.merge(&pending);
+        if (o != b and o.wlbuf != null and !o.stale) o.damage.merge(&pending);
     }
-    var bands: [be.Damage.MAX]be.Damage.Band = undefined;
-    for (b.damage.list(win.h, &bands)) |bd| {
-        const off = idx(bd[0]) * stride;
-        const end = idx(bd[1]) * stride;
-        @memcpy(b.data.?[off..end], src[off..end]);
-    }
-    b.damage.clear();
 
+    var bands: [be.Damage.MAX]be.Damage.Band = undefined;
     c.wl_surface_attach(surface, b.wlbuf, 0, 0);
     for (pending.list(win.h, &bands)) |bd| c.wl_surface_damage_buffer(surface, 0, bd[0], win.w, bd[1] - bd[0]);
     pending.clear();
@@ -1046,6 +1242,10 @@ fn present() void {
     c.wl_surface_commit(surface);
     committed = true;
     b.busy = true;
+    last_buf = b;
+    active_buf = null;
+    cr = null;
+    last_sf = null;
 }
 
 pub fn xfinishdraw() void {
@@ -1062,11 +1262,16 @@ fn cresize(width: i32, height: i32) void {
     flint.tresize(col, row);
     win.tw = col * win.cw;
     win.th = row * win.ch;
-    makecanvas(win.w, win.h);
+    active_buf = null;
+    last_buf = null;
+    cr = null;
+    last_sf = null;
+    pending.setfull();
     for (&buffers) |*b| {
         if (b.wlbuf == null) continue;
         if (b.busy) b.stale = true else destroybuf(b);
     }
+    updateOpaqueRegion();
     flint.ttyresize(win.tw, win.th);
 }
 
@@ -1107,6 +1312,7 @@ pub fn changealpha(arg: *const Arg) void {
     if ((config.alpha > 0 and arg.f < 0) or (config.alpha < 1 and arg.f > 0)) config.alpha += arg.f;
     config.alpha = limit(config.alpha, 0, 1);
     xloadcols();
+    updateOpaqueRegion();
     flint.redraw();
 }
 
@@ -1118,7 +1324,6 @@ pub fn zoom(arg: *const Arg) void {
 pub fn zoomabs(arg: *const Arg) void {
     unloadfonts();
     loadfonts(usedfont, arg.f);
-    loadsparefonts();
     cresize(0, 0);
     flint.redraw();
 }
@@ -1383,17 +1588,42 @@ const modnames = [_]ModName{
     .{ .name = "Mod5", .mask = c.Mod5Mask },
 };
 
-fn modmask() u32 {
-    const st = xkb_state orelse return 0;
+fn updateModmask() void {
+    const st = xkb_state orelse {
+        cached_modmask = 0;
+        return;
+    };
     var m: u32 = 0;
-    for (modnames) |md| {
-        if (c.xkb_state_mod_name_is_active(st, md.name, c.XKB_STATE_MODS_EFFECTIVE) > 0) m |= md.mask;
+    for (modnames, 0..) |md, i| {
+        if (mod_indices[i] != c.XKB_MOD_INVALID and
+            c.xkb_state_mod_index_is_active(st, mod_indices[i], c.XKB_STATE_MODS_EFFECTIVE) > 0)
+        {
+            m |= md.mask;
+        }
     }
-    return m;
+    cached_modmask = m;
+}
+
+inline fn modmask() u32 {
+    return cached_modmask;
+}
+
+fn ensureCompose() void {
+    if (compose_inited) return;
+    compose_inited = true;
+    var locale: [*c]const u8 = c.getenv("LC_ALL");
+    if (locale == null or locale[0] == 0) locale = c.getenv("LC_CTYPE");
+    if (locale == null or locale[0] == 0) locale = c.getenv("LANG");
+    if (locale == null or locale[0] == 0) locale = "C";
+    if (c.xkb_compose_table_new_from_locale(xkb_ctx, locale, c.XKB_COMPOSE_COMPILE_NO_FLAGS)) |table| {
+        compose_state = c.xkb_compose_state_new(table, c.XKB_COMPOSE_STATE_NO_FLAGS);
+        c.xkb_compose_table_unref(table);
+    }
 }
 
 fn handlekeycode(keycode: u32) void {
     const st = xkb_state orelse return;
+    ensureCompose();
     var sym = c.xkb_state_key_get_one_sym(st, keycode);
     var buf: [64]u8 = undefined;
     var n: usize = 0;
@@ -1459,6 +1689,10 @@ fn kb_keymap(_: ?*anyopaque, _: ?*c.struct_wl_keyboard, format: u32, fd: i32, si
     if (xkb_keymap) |old| c.xkb_keymap_unref(old);
     xkb_keymap = km;
     xkb_state = st;
+    for (modnames, 0..) |md, i| {
+        mod_indices[i] = c.xkb_keymap_mod_get_index(km, md.name);
+    }
+    updateModmask();
 }
 
 fn kb_enter(_: ?*anyopaque, _: ?*c.struct_wl_keyboard, serial: u32, _: ?*c.struct_wl_surface, _: [*c]c.struct_wl_array) callconv(.c) void {
@@ -1494,7 +1728,10 @@ fn kb_key(_: ?*anyopaque, _: ?*c.struct_wl_keyboard, serial: u32, _: u32, key: u
 }
 
 fn kb_modifiers(_: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, depressed: u32, latched: u32, locked: u32, group: u32) callconv(.c) void {
-    if (xkb_state) |st| _ = c.xkb_state_update_mask(st, depressed, latched, locked, 0, 0, group);
+    if (xkb_state) |st| {
+        _ = c.xkb_state_update_mask(st, depressed, latched, locked, 0, 0, group);
+        updateModmask();
+    }
 }
 
 fn kb_repeat(_: ?*anyopaque, _: ?*c.struct_wl_keyboard, rate: i32, delay: i32) callconv(.c) void {
@@ -1586,6 +1823,10 @@ fn brelease(button: u32) void {
 fn ptr_enter(_: ?*anyopaque, ptr: ?*c.struct_wl_pointer, serial: u32, _: ?*c.struct_wl_surface, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
     ptr_x = c.wl_fixed_to_double(sx);
     ptr_y = c.wl_fixed_to_double(sy);
+    if (!cursor_loaded) {
+        cursor_loaded = true;
+        loadcursor();
+    }
     if (cursor_image) |img| {
         c.wl_pointer_set_cursor(ptr, serial, cursor_surface, @intCast(img.*.hotspot_x), @intCast(img.*.hotspot_y));
     }
@@ -1599,13 +1840,16 @@ fn ptr_motion(_: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, sx: c.wl_fixed_t
     ptr_x = c.wl_fixed_to_double(sx);
     ptr_y = c.wl_fixed_to_double(sy);
     if (!running) return;
-    wakeup = true;
     const state = modmask();
     if (isSet(MODE_MOUSE) and (state & config.forceselmod) == 0) {
+        wakeup = true;
         be.mousereport(.motion, 0, state, evcol(), evrow(), win.mode);
         return;
     }
-    if ((buttons_down & 1) != 0) mousesel(false);
+    if ((buttons_down & 1) != 0) {
+        wakeup = true;
+        mousesel(false);
+    }
 }
 
 fn ptr_button(_: ?*anyopaque, _: ?*c.struct_wl_pointer, serial: u32, _: u32, button: u32, state: u32) callconv(.c) void {
@@ -1709,8 +1953,9 @@ fn xsurface_configure(_: ?*anyopaque, xs: ?*c.struct_xdg_surface, serial: u32) c
     const h = if (pending_h > 0) pending_h else win.h;
     if (!configured or w != win.w or h != win.h) {
         if (running) {
-            cresize(w, h);
-            flint.redraw();
+            win.w = w;
+            win.h = h;
+            needs_resize = true;
         } else {
             win.w = w;
             win.h = h;
@@ -1718,10 +1963,6 @@ fn xsurface_configure(_: ?*anyopaque, xs: ?*c.struct_xdg_surface, serial: u32) c
     }
     configured = true;
     need_present = true;
-    if (running) {
-        present();
-        if (committed and pending.isempty()) c.wl_surface_commit(surface);
-    }
 }
 
 const xsurface_listener = c.struct_xdg_surface_listener{ .configure = xsurface_configure };
@@ -1803,14 +2044,6 @@ fn loadcursor() void {
 
 fn setupxkb() void {
     xkb_ctx = c.xkb_context_new(c.XKB_CONTEXT_NO_FLAGS);
-    var locale: [*c]const u8 = c.getenv("LC_ALL");
-    if (locale == null or locale[0] == 0) locale = c.getenv("LC_CTYPE");
-    if (locale == null or locale[0] == 0) locale = c.getenv("LANG");
-    if (locale == null or locale[0] == 0) locale = "C";
-    if (c.xkb_compose_table_new_from_locale(xkb_ctx, locale, c.XKB_COMPOSE_COMPILE_NO_FLAGS)) |table| {
-        compose_state = c.xkb_compose_state_new(table, c.XKB_COMPOSE_STATE_NO_FLAGS);
-        c.xkb_compose_table_unref(table);
-    }
     repeat_fd = c.timerfd_create(c.CLOCK_MONOTONIC, c.TFD_NONBLOCK | c.TFD_CLOEXEC);
 }
 
@@ -1820,7 +2053,6 @@ fn doreload() void {
     unloadfonts();
     usedfont = be.opt_font orelse config.font;
     loadfonts(usedfont, 0);
-    loadsparefonts();
     _ = xsetcursor(@intCast(config.cursorshape));
     cresize(win.w, win.h);
     flint.redraw();
@@ -1869,6 +2101,11 @@ fn run() void {
         }
         if ((fds[0].revents & (c.POLLHUP | c.POLLERR)) != 0) die("lost the Wayland connection\n", .{});
         _ = c.wl_display_dispatch_pending(display);
+        if (needs_resize) {
+            needs_resize = false;
+            cresize(win.w, win.h);
+            flint.redraw();
+        }
         _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
 
         const ttyready = (fds[1].revents & (c.POLLIN | c.POLLHUP)) != 0;
@@ -1911,7 +2148,7 @@ fn run() void {
             }
         }
 
-        if (flint.smoothactive()) timeout = if (timeout < 0) 8 else @min(timeout, 8);
+        if (flint.smoothactive() and frame_cb == null) timeout = if (timeout < 0) 8 else @min(timeout, 8);
         flint.draw();
         drawing = false;
     }
@@ -1928,7 +2165,6 @@ pub fn start() bool {
         return false;
     }
     setupxkb();
-    _ = c.wl_display_roundtrip(display);
 
     if (ddm != null and seat != null) {
         ddev = c.wl_data_device_manager_get_data_device(ddm, seat);
@@ -1940,10 +2176,8 @@ pub fn start() bool {
     }
 
     if (c.FcInit() == 0) die("could not init fontconfig.\n", .{});
-    if (c.FT_Init_FreeType(&ftlib) != 0) die("could not init freetype.\n", .{});
     usedfont = be.opt_font orelse config.font;
     loadfonts(usedfont, 0);
-    loadsparefonts();
     xloadcols();
 
     flint.tnew(@intCast(config.cols), @intCast(config.rows));
@@ -1971,7 +2205,6 @@ pub fn start() bool {
         if (c.wl_display_dispatch(display) < 0) die("lost the Wayland connection\n", .{});
     }
 
-    loadcursor();
     _ = c.clock_gettime(c.CLOCK_MONOTONIC, &tclick1);
     _ = c.clock_gettime(c.CLOCK_MONOTONIC, &tclick2);
     flint.selinit();
