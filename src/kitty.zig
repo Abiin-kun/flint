@@ -14,6 +14,8 @@ const Stored = struct {
     number: u32,
     pixmap: *be.Pixmap,
     serial: u64,
+    /// The program gave it no name, so it cannot be shown a second time.
+    unnamed: bool,
 
     fn bytes(s: *const Stored) usize {
         return @as(usize, s.pixmap.w) * s.pixmap.h * 4;
@@ -146,6 +148,22 @@ inline fn b64decode32(in: *const [32]u8, out: *[32]u8) bool {
     };
     out.* = @shuffle(u8, @as(Bytes, @bitCast(y)), undefined, order);
     return true;
+}
+
+/// Forgets all images, and what has arrived of the next one.
+pub fn reset() void {
+    while (nstore > 0) dropstored(nstore - 1, false);
+    chunking = false;
+    payfree();
+}
+
+/// The image id is no longer shown in one of the places it was.
+pub fn unplaced(id: u32) void {
+    for (store[0..nstore], 0..) |s, i| {
+        if (s.id != id) continue;
+        if (s.unnamed and !flint.kittyhasplacements(id)) dropstored(i, false);
+        return;
+    }
 }
 
 fn payreset() void {
@@ -293,13 +311,24 @@ fn transmit(cmd: Cmd) void {
         id = nextid;
         nextid +%= 1;
         if (nextid == 0) nextid = 0xF0000000;
+        if (cmd.I == 0) return showunnamed(id, cmd, pixmap);
     }
-    storeimage(id, cmd.I, pixmap);
+    storeimage(id, cmd.I, pixmap, false);
 
     if (cmd.a == 'T') {
         place(id, cmd) catch |e| return respond(cmd, id, e);
     }
     respond(cmd, id, null);
+}
+
+// Shows an image that nothing can refer to afterwards. Only what is shown of
+// it is kept, and only for as long as it is shown.
+fn showunnamed(id: u32, cmd: Cmd, pixmap: *be.Pixmap) void {
+    defer pixmap.unref();
+    if (cmd.a != 'T') return;
+    const v = view(pixmap, id, cmd) catch return;
+    storeimage(id, 0, v.pixmap.ref(), true);
+    flint.placeimage(v.pixmap, v.placement);
 }
 
 fn forbiddenpath(path: []const u8) bool {
@@ -369,21 +398,36 @@ fn readmedium(cmd: Cmd, name: []const u8) Err![]u8 {
 
 fn inflate(cmd: Cmd, data: []const u8) Err![]u8 {
     var cap: usize = switch (cmd.f) {
-        24 => @as(usize, cmd.s) * cmd.v * 3,
-        32 => @as(usize, cmd.s) * cmd.v * 4,
-        else => @max(data.len * 4, 4096),
+        24 => @as(usize, cmd.s) *| cmd.v *| 3,
+        32 => @as(usize, cmd.s) *| cmd.v *| 4,
+        // Only the data tells how long a PNG is.
+        else => @min(@max(data.len * 4, 4096), MAX_PAYLOAD),
     };
     if (cap == 0) return Err.EINVAL;
-    while (cap <= MAX_PAYLOAD) {
-        const out = flint.xmalloc(u8, cap);
-        var outlen: c.uLongf = cap;
-        const rc = c.uncompress(out, &outlen, data.ptr, data.len);
-        if (rc == c.Z_OK) return out[0..outlen];
-        c.free(out);
-        if (rc != c.Z_BUF_ERROR or cmd.f != 100) return Err.EINVAL;
-        cap *= 2;
+    if (cap > MAX_PAYLOAD) return Err.EFBIG;
+
+    var z: c.z_stream = std.mem.zeroes(c.z_stream);
+    if (c.inflateInit(&z) != c.Z_OK) return Err.ENOMEM;
+    defer _ = c.inflateEnd(&z);
+    z.next_in = @constCast(data.ptr);
+    z.avail_in = @intCast(data.len);
+
+    var out = flint.xmalloc(u8, cap);
+    errdefer c.free(out);
+    var n: usize = 0;
+    while (true) {
+        z.next_out = out + n;
+        z.avail_out = @intCast(cap - n);
+        const rc = c.inflate(&z, c.Z_NO_FLUSH);
+        n = cap - z.avail_out;
+        if (rc == c.Z_STREAM_END) return out[0..n];
+        if (rc != c.Z_OK and rc != c.Z_BUF_ERROR) return Err.EINVAL;
+        if (z.avail_out > 0) return Err.ENODATA;
+        if (cmd.f == 24 or cmd.f == 32) return Err.EINVAL;
+        if (cap == MAX_PAYLOAD) return Err.EFBIG;
+        cap = @min(cap * 2, MAX_PAYLOAD);
+        out = flint.xrealloc(u8, out, cap);
     }
-    return Err.EFBIG;
 }
 
 // Turns 8 pixels with red first into ours, premultiplied.
@@ -524,14 +568,14 @@ fn findnumber(number: u32) ?*Stored {
     return best;
 }
 
-fn storeimage(id: u32, number: u32, pixmap: *be.Pixmap) void {
+fn storeimage(id: u32, number: u32, pixmap: *be.Pixmap, unnamed: bool) void {
     for (store[0..nstore], 0..) |s, i| {
         if (s.id == id) {
             dropstored(i, true);
             break;
         }
     }
-    const img = Stored{ .id = id, .number = number, .pixmap = pixmap, .serial = serial + 1 };
+    const img = Stored{ .id = id, .number = number, .pixmap = pixmap, .serial = serial + 1, .unnamed = unnamed };
     evict(img.bytes());
     serial += 1;
     store[nstore] = img;
@@ -587,8 +631,14 @@ fn scaled(img: *const be.Pixmap, sx: u32, sy: u32, sw: u32, sh: u32, dw: u32, dh
 
 fn place(id: u32, cmd: Cmd) Err!void {
     if (id == 0) return Err.ENOENT;
-    const img = (find(id) orelse return Err.ENOENT).pixmap;
+    const v = try view((find(id) orelse return Err.ENOENT).pixmap, id, cmd);
+    flint.placeimage(v.pixmap, v.placement);
+}
 
+const View = struct { pixmap: *be.Pixmap, placement: flint.Placement };
+
+// What cmd wants to show of img. The pixmap is a new reference.
+fn view(img: *be.Pixmap, id: u32, cmd: Cmd) Err!View {
     const sx = @min(cmd.x, img.w - 1);
     const sy = @min(cmd.y, img.h - 1);
     const sw = if (cmd.w > 0) @min(cmd.w, img.w - sx) else img.w - sx;
@@ -620,9 +670,9 @@ fn place(id: u32, cmd: Cmd) Err!void {
         pl.srcy = sy;
         pl.srcw = sw;
         pl.srch = sh;
-        return flint.placeimage(img.ref(), pl);
+        return .{ .pixmap = img.ref(), .placement = pl };
     }
-    flint.placeimage(scaled(img, sx, sy, sw, sh, @intCast(dw), @intCast(dh)), pl);
+    return .{ .pixmap = scaled(img, sx, sy, sw, sh, @intCast(dw), @intCast(dh)), .placement = pl };
 }
 
 fn delete(cmd: Cmd) void {
@@ -664,11 +714,14 @@ fn delete(cmd: Cmd) void {
     }
 
     if (!free) return;
-    if (what == 'a') {
+    if (what == 'a' or what == 'r') {
+        // Images count even if they are not shown anywhere.
         var i = nstore;
         while (i > 0) {
             i -= 1;
-            if (!flint.kittyhasplacements(store[i].id)) dropstored(i, false);
+            const id = store[i].id;
+            if (what == 'r' and (id < cmd.x or id > cmd.y)) continue;
+            if (!flint.kittyhasplacements(id)) dropstored(i, false);
         }
         return;
     }

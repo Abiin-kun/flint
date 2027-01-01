@@ -79,8 +79,13 @@ const Decoder = struct {
             d.overflow = true;
             return false;
         }
-        const nw: usize = @min(MAX_DIM, @max(w, d.stride, 64));
-        const nh: usize = @min(MAX_DIM, @max(h, d.rows * 2, 64));
+        // Images that do not say how wide they are grow one column at a time.
+        var nw: usize = if (w <= d.stride) d.stride else @min(MAX_DIM, @max(w, d.stride * 2, 64));
+        var nh: usize = if (h <= d.rows) d.rows else @min(MAX_DIM, @max(h, d.rows * 2, 64));
+        if (nw * nh > MAX_PIXELS) {
+            nw = @max(w, d.stride);
+            nh = @max(h, d.rows);
+        }
         if (nw * nh > MAX_PIXELS) {
             d.overflow = true;
             return false;
