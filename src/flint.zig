@@ -62,7 +62,7 @@ pub inline fn cellvec(g: *const Glyph) CellVec {
 // sequences (ZWJ, VS16, skin tones, flags). Each distinct sequence is
 // interned once; Glyph.ext is its index, 0 meaning a single codepoint.
 const CLUSTER_RUNES_MAX = 32;
-const CLUSTER_TABLE_SIZE = 1 << 17;
+const CLUSTER_TABLE_MAX = 1 << 17;
 
 const ClusterEntry = struct { off: u32, len: u8 };
 
@@ -72,7 +72,8 @@ var cl_poolcap: usize = 0;
 var cl_entries: [*]ClusterEntry = undefined;
 var cl_count: usize = 1;
 var cl_cap: usize = 0;
-var cl_table: ?[*]u16 = null;
+// Finds a sequence by its hash. At least half of it is empty.
+var cl_table: []u16 = &.{};
 
 pub fn clusterrunes(ext: u16) []const Rune {
     if (ext == 0 or ext >= cl_count) return &.{};
@@ -84,22 +85,9 @@ pub fn clusterrunes(ext: u16) []const Rune {
 // or 0 once the table is full.
 fn clusterintern(runes: []const Rune) u16 {
     if (runes.len == 0 or runes.len > CLUSTER_RUNES_MAX) return 0;
-    const table = cl_table orelse blk: {
-        const t = xmalloc(u16, CLUSTER_TABLE_SIZE);
-        @memset(t[0..CLUSTER_TABLE_SIZE], 0);
-        cl_table = t;
-        break :blk t;
-    };
-
-    var h: u32 = 2166136261;
-    for (runes) |r| {
-        h ^= r;
-        h *%= 16777619;
-    }
-    var i: usize = h & (CLUSTER_TABLE_SIZE - 1);
-    while (table[i] != 0) : (i = (i + 1) & (CLUSTER_TABLE_SIZE - 1)) {
-        if (std.mem.eql(Rune, clusterrunes(table[i]), runes)) return table[i];
-    }
+    if (cl_count * 2 > cl_table.len and cl_table.len < CLUSTER_TABLE_MAX) clustergrow();
+    const slot = clusterslot(runes);
+    if (slot.* != 0) return slot.*;
     if (cl_count > std.math.maxInt(u16)) return 0;
 
     if (cl_poollen + runes.len > cl_poolcap) {
@@ -117,8 +105,28 @@ fn clusterintern(runes: []const Rune) u16 {
     cl_poollen += runes.len;
     const id: u16 = @intCast(cl_count);
     cl_count += 1;
-    table[i] = id;
+    slot.* = id;
     return id;
+}
+
+// Where in the table runes are, or belong.
+fn clusterslot(runes: []const Rune) *u16 {
+    var h: u32 = 2166136261;
+    for (runes) |r| {
+        h ^= r;
+        h *%= 16777619;
+    }
+    var i: usize = h & (cl_table.len - 1);
+    while (cl_table[i] != 0 and !std.mem.eql(Rune, clusterrunes(cl_table[i]), runes)) i = (i + 1) & (cl_table.len - 1);
+    return &cl_table[i];
+}
+
+fn clustergrow() void {
+    c.free(if (cl_table.len == 0) null else cl_table.ptr);
+    const n = @max(cl_table.len * 4, 512);
+    cl_table = xmalloc(u16, n)[0..n];
+    @memset(cl_table, 0);
+    for (1..cl_count) |id| clusterslot(clusterrunes(@intCast(id))).* = @intCast(id);
 }
 
 // Appends r to the codepoints of the cell at (x, y).
@@ -808,22 +816,31 @@ fn setSignal(sig: c_int, handler: c.__sighandler_t) c.__sighandler_t {
     return c.signal(sig, handler);
 }
 
-fn execsh(cmd: [*:0]const u8, args: ?[*:null]?[*:0]u8) noreturn {
-    c.__errno_location().* = 0;
-    const pw = c.getpwuid(c.getuid());
-    if (pw == null) {
-        if (errno() != 0)
-            die("getpwuid: {s}\n", .{strerr()})
-        else
-            die("who are you?\n", .{});
-    }
+// The value of an environment variable, unless it is empty.
+fn getenv(name: [*:0]const u8) ?[*:0]const u8 {
+    const v = c.getenv(name) orelse return null;
+    return if (v[0] == 0) null else v;
+}
 
-    const sh: [*:0]const u8 = if (c.getenv("SHELL")) |s|
-        s
-    else if (pw.*.pw_shell[0] != 0)
-        pw.*.pw_shell
-    else
-        cmd;
+fn execsh(cmd: [*:0]const u8, args: ?[*:null]?[*:0]u8) noreturn {
+    var user = getenv("USER") orelse getenv("LOGNAME");
+    var home = getenv("HOME");
+    var shell = getenv("SHELL");
+    // Asking who the user is may take a while, and mostly is not needed.
+    if (user == null or home == null or shell == null) {
+        c.__errno_location().* = 0;
+        const pw = c.getpwuid(c.getuid());
+        if (pw == null) {
+            if (errno() != 0)
+                die("getpwuid: {s}\n", .{strerr()})
+            else
+                die("who are you?\n", .{});
+        }
+        user = user orelse pw.*.pw_name;
+        home = home orelse pw.*.pw_dir;
+        if (shell == null and pw.*.pw_shell[0] != 0) shell = pw.*.pw_shell;
+    }
+    const sh = shell orelse cmd;
 
     const prog: [*:0]const u8 = if (args) |a|
         a[0].?
@@ -838,10 +855,10 @@ fn execsh(cmd: [*:0]const u8, args: ?[*:null]?[*:0]u8) noreturn {
     _ = c.unsetenv("COLUMNS");
     _ = c.unsetenv("LINES");
     _ = c.unsetenv("TERMCAP");
-    _ = c.setenv("LOGNAME", pw.*.pw_name, 1);
-    _ = c.setenv("USER", pw.*.pw_name, 1);
+    _ = c.setenv("LOGNAME", user.?, 1);
+    _ = c.setenv("USER", user.?, 1);
     _ = c.setenv("SHELL", sh, 1);
-    _ = c.setenv("HOME", pw.*.pw_dir, 1);
+    _ = c.setenv("HOME", home.?, 1);
     _ = c.setenv("TERM", config.termname, 1);
 
     childsignals();
@@ -1205,6 +1222,7 @@ fn tcursor(mode: i32) void {
 fn treset() void {
     kscrolldown(&.{ .i = term.scr });
     deleteallimages();
+    kitty.reset();
     term.c = .{
         .attr = .{ .mode = ATTR_NULL, .fg = config.defaultfg, .bg = config.defaultbg },
         .x = 0,
@@ -2458,22 +2476,38 @@ pub fn externalpipe(arg: *const Arg) void {
     }
 
     _ = c.close(to[0]);
+    var out: [16 << 10]u8 = undefined;
+    var len: usize = 0;
     const lines = hist.len() + term.row;
     var wrapped = false;
     var n: i32 = 0;
     send: while (n < lines) : (n += 1) {
         const bp = if (n < hist.len()) hist.line(n) else term.line[idx(n - hist.len())];
         // One blank after the text keeps lines apart once a script joins them.
-        const len = @min(linelength(bp) + 1, term.col);
+        const cells = @min(linelength(bp) + 1, term.col);
         if (linelength(bp) == 0) continue;
-        for (bp[0..idx(len)]) |g| {
+        for (bp[0..idx(cells)]) |g| {
             if ((g.mode & ATTR_WDUMMY) != 0) continue;
-            if (xwrite(to[1], buf[0..glyphutf8(g, &buf)]) < 0) break :send;
+            if (len + buf.len + 1 > out.len) {
+                if (xwrite(to[1], out[0..len]) < 0) break :send;
+                len = 0;
+            }
+            const text = buf[0..glyphutf8(g, &buf)];
+            @memcpy(out[len..][0..text.len], text);
+            len += text.len;
         }
-        wrapped = (bp[idx(len - 1)].mode & ATTR_WRAP) != 0;
-        if (!wrapped and xwrite(to[1], "\n") < 0) break;
+        wrapped = (bp[idx(cells - 1)].mode & ATTR_WRAP) != 0;
+        if (!wrapped) {
+            out[len] = '\n';
+            len += 1;
+        }
+    } else {
+        if (wrapped) {
+            out[len] = '\n';
+            len += 1;
+        }
+        _ = xwrite(to[1], out[0..len]);
     }
-    if (wrapped) _ = xwrite(to[1], "\n");
     _ = c.close(to[1]);
 }
 
@@ -3465,10 +3499,13 @@ fn capturestart(kind: Capture) void {
 fn capturefinish() void {
     switch (capture) {
         .sixel => sixelfinish(),
-        .kitty => {
-            defer sixellen = 0;
-            if (!sixeloverflow) kitty.handle(if (sixelbuf) |b| b[0..sixellen] else &.{});
-        },
+        .kitty => if (!sixeloverflow) kitty.handle(if (sixelbuf) |b| b[0..sixellen] else &.{}),
+    }
+    sixellen = 0;
+    if (sixelcap > 1024 * 1024) {
+        c.free(sixelbuf);
+        sixelbuf = null;
+        sixelcap = 0;
     }
 }
 
@@ -3526,14 +3563,6 @@ fn sixelappend(data: []const u8) void {
 }
 
 fn sixelfinish() void {
-    defer {
-        sixellen = 0;
-        if (sixelcap > 1024 * 1024) {
-            c.free(sixelbuf);
-            sixelbuf = null;
-            sixelcap = 0;
-        }
-    }
     if (sixeloverflow or sixellen == 0) return;
     const img = sixel.decode(sixelbuf.?[0..sixellen], sixeltransparent) orelse return;
     placeimage(img, .{});
@@ -3560,8 +3589,10 @@ fn dirtyimage(img: *const Image) void {
 fn deleteimage(i: usize) void {
     dirtyimage(&images[i]);
     images[i].pixmap.unref();
+    const kid = images[i].kid;
     std.mem.copyForwards(Image, images[i .. nimages - 1], images[i + 1 .. nimages]);
     nimages -= 1;
+    if (kid != 0) kitty.unplaced(kid);
 }
 
 fn deleteallimages() void {

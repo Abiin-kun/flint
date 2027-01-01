@@ -24,6 +24,8 @@ pub fn build(b: *std.Build) void {
         "icon",
         "Path of the window icon PNG loaded at runtime",
     ) orelse "/usr/local/share/pixmaps/flint.png";
+    const strip = b.option(bool, "strip", "Leave out debug information (default: true if fast or small)") orelse
+        (optimize == .fast or optimize == .small);
     const wayland = b.option(bool, "wayland", "Build the native Wayland backend (default: true)") orelse true;
 
     const translate_c = b.addTranslateC(.{
@@ -73,6 +75,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .strip = strip,
         .imports = &.{
             .{ .name = "c", .module = c_mod },
             .{ .name = "build_options", .module = options.createModule() },
