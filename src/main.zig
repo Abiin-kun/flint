@@ -10,6 +10,10 @@ const wl = if (build_options.wayland) @import("wl.zig") else struct {};
 
 const die = flint.die;
 
+// A signal stack would sit in every thread's memory, and only helps to print
+// a trace after a stack overflow.
+pub const std_options: std.Options = .{ .signal_stack_size = null };
+
 fn usage() noreturn {
     const a = std.mem.span(be.argv0);
     die("usage: {s} [-aiv] [-c class] [-f font] [-g geometry]" ++

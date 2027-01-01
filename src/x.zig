@@ -242,6 +242,8 @@ pub fn resized() void {
     hints();
 }
 
+pub fn idle() void {}
+
 fn expose(e: *c.XEvent) void {
     render.damage.add(e.xexpose.y, e.xexpose.y + e.xexpose.height);
     be.drawnow = true;

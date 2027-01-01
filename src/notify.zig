@@ -47,6 +47,7 @@ pub fn send(title: []const u8, body: []const u8, urgency: Urgency, only_unfocuse
     if (child == 0) {
         if (c.fork() == 0) {
             _ = c.setsid();
+            flint.childsignals();
             const devnull = c.open("/dev/null", c.O_RDWR);
             if (devnull >= 0) {
                 _ = c.dup2(devnull, 0);
