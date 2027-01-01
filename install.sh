@@ -243,17 +243,17 @@ find_zig() {
 
 pkg_hint() {
     if command -v xbps-install >/dev/null 2>&1; then
-        echo "xbps-install -S pkg-config libX11-devel libXrender-devel libXft-devel fontconfig-devel freetype-devel harfbuzz-devel gd-devel zlib-devel ncurses wayland-devel wayland-protocols libxkbcommon-devel cairo-devel libnotify"
+        echo "xbps-install -S pkg-config libX11-devel libXrender-devel libXext-devel fontconfig-devel freetype-devel harfbuzz-devel libpng-devel zlib-devel ncurses wayland-devel wayland-protocols libxkbcommon-devel libnotify"
     elif command -v apt-get >/dev/null 2>&1; then
-        echo "apt-get install -y pkg-config libx11-dev libxrender-dev libxft-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev libgd-dev zlib1g-dev ncurses-bin libwayland-dev wayland-protocols libxkbcommon-dev libcairo2-dev libnotify-bin"
+        echo "apt-get install -y pkg-config libx11-dev libxrender-dev libxext-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev libpng-dev zlib1g-dev ncurses-bin libwayland-dev wayland-protocols libxkbcommon-dev libnotify-bin"
     elif command -v pacman >/dev/null 2>&1; then
-        echo "pacman -S --needed pkgconf libx11 libxrender libxft fontconfig freetype2 harfbuzz gd zlib ncurses wayland wayland-protocols libxkbcommon cairo libnotify"
+        echo "pacman -S --needed pkgconf libx11 libxrender libxext fontconfig freetype2 harfbuzz libpng zlib ncurses wayland wayland-protocols libxkbcommon libnotify"
     elif command -v dnf >/dev/null 2>&1; then
-        echo "dnf install -y pkgconf-pkg-config libX11-devel libXrender-devel libXft-devel fontconfig-devel freetype-devel harfbuzz-devel gd-devel zlib-devel ncurses wayland-devel wayland-protocols-devel libxkbcommon-devel cairo-devel libnotify"
+        echo "dnf install -y pkgconf-pkg-config libX11-devel libXrender-devel libXext-devel fontconfig-devel freetype-devel harfbuzz-devel libpng-devel zlib-devel ncurses wayland-devel wayland-protocols-devel libxkbcommon-devel libnotify"
     elif command -v zypper >/dev/null 2>&1; then
-        echo "zypper install -y pkg-config libX11-devel libXrender-devel libXft-devel fontconfig-devel freetype2-devel harfbuzz-devel gd-devel zlib-devel ncurses-utils wayland-devel wayland-protocols-devel libxkbcommon-devel cairo-devel libnotify-tools"
+        echo "zypper install -y pkg-config libX11-devel libXrender-devel libXext-devel fontconfig-devel freetype2-devel harfbuzz-devel libpng16-devel zlib-devel ncurses-utils wayland-devel wayland-protocols-devel libxkbcommon-devel libnotify-tools"
     elif command -v apk >/dev/null 2>&1; then
-        echo "apk add pkgconf libx11-dev libxrender-dev libxft-dev fontconfig-dev freetype-dev harfbuzz-dev gd-dev zlib-dev ncurses wayland-dev wayland-protocols libxkbcommon-dev cairo-dev libnotify"
+        echo "apk add pkgconf libx11-dev libxrender-dev libxext-dev fontconfig-dev freetype-dev harfbuzz-dev libpng-dev zlib-dev ncurses wayland-dev wayland-protocols libxkbcommon-dev libnotify"
     fi
 }
 
@@ -280,12 +280,12 @@ check_deps() {
     command -v pkg-config >/dev/null 2>&1 || { offer_install && check_deps && return; die "pkg-config is required"; }
 
     missing=
-    checklibs x11 xrender xft fontconfig freetype2 harfbuzz gdlib zlib
+    checklibs x11 xext xrender fontconfig freetype2 harfbuzz libpng zlib
     core_missing=$missing
 
     if [ "$WAYLAND" = 1 ]; then
         missing=
-        checklibs wayland-client wayland-cursor wayland-protocols xkbcommon cairo
+        checklibs wayland-client wayland-cursor wayland-protocols xkbcommon
         command -v wayland-scanner >/dev/null 2>&1 || missing="$missing wayland-scanner"
         wl_missing=$missing
     else

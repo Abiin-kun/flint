@@ -23,16 +23,7 @@ pub fn boxdrawindex(g: *const Glyph) u16 {
     return d.boxdata[g.u & 0xff];
 }
 
-pub fn drawboxes(pt: anytype, x0: i32, y: i32, cw: i32, ch: i32, specs: anytype, len: i32) void {
-    var x = x0;
-    var i: usize = 0;
-    while (i < len) : (i += 1) {
-        drawbox(pt, x, y, cw, ch, @truncate(specs[i].glyph));
-        x += cw;
-    }
-}
-
-fn drawbox(pt: anytype, x: i32, y: i32, w: i32, h: i32, bd: u16) void {
+pub fn drawbox(pt: anytype, x: i32, y: i32, w: i32, h: i32, bd: u16) void {
     const cat = bd & ~(d.BDB | 0xff);
     const data: i32 = bd & 0xff;
     if ((bd & (d.BDL | d.BDA)) != 0) {

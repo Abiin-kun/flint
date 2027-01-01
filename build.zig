@@ -8,6 +8,13 @@ const protocols = [_][2][]const u8{
     .{ "primary-selection-unstable-v1", "unstable/primary-selection/primary-selection-unstable-v1.xml" },
 };
 
+// Lets src/c.h include the headers of a library without linking to it.
+fn addheaders(b: *std.Build, translate_c: *std.Build.Step.TranslateC, lib: []const u8) void {
+    const flags = b.run(&.{ "pkg-config", "--cflags-only-I", lib });
+    var it = std.mem.tokenizeAny(u8, flags, " \t\r\n");
+    while (it.next()) |flag| translate_c.addIncludePath(.{ .cwd_relative = b.dupe(flag[2..]) });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -25,15 +32,18 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    for ([_][]const u8{ "x11", "xrender", "xft", "fontconfig", "freetype2", "harfbuzz", "gdlib", "zlib" }) |lib| {
-        translate_c.linkSystemLibrary(lib, .{});
-    }
+    const libs = [_][]const u8{ "fontconfig", "freetype2", "libpng", "zlib" };
+    // Only their headers: these are loaded at run time if they are needed.
+    const lazylibs = [_][]const u8{ "x11", "xext", "xrender", "harfbuzz" };
+    for (libs) |lib| translate_c.linkSystemLibrary(lib, .{});
+    for (lazylibs) |lib| addheaders(b, translate_c, lib);
 
     var protocol_code: [protocols.len]std.Build.LazyPath = undefined;
     if (wayland) {
-        for ([_][]const u8{ "wayland-client", "wayland-cursor", "xkbcommon", "cairo" }) |lib| {
+        for ([_][]const u8{ "wayland-client", "xkbcommon" }) |lib| {
             translate_c.linkSystemLibrary(lib, .{});
         }
+        addheaders(b, translate_c, "wayland-cursor");
         translate_c.addCFlags(&.{"-DFLINT_WAYLAND"});
 
         const protodir = b.option([]const u8, "wayland-protocols", "wayland-protocols data directory") orelse

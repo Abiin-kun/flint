@@ -21,6 +21,9 @@
 #include <unistd.h>
 #include <wchar.h>
 #include <pty.h>
+#include <dlfcn.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -30,13 +33,20 @@
 #include <X11/XKBlib.h>
 #include <X11/Xresource.h>
 #include <X11/extensions/Xrender.h>
-#include <X11/Xft/Xft.h>
+#include <X11/extensions/XShm.h>
+
 #include <fontconfig/fontconfig.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_ADVANCES_H
+#include FT_LCD_FILTER_H
+#include FT_SYNTHESIS_H
+#include FT_TRUETYPE_TABLES_H
 
 #include <hb.h>
 #include <hb-ft.h>
 
-#include <gd.h>
+#include <png.h>
 #include <zlib.h>
 
 #ifdef FLINT_WAYLAND
@@ -46,8 +56,6 @@
 #include <wayland-cursor.h>
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-compose.h>
-#include <cairo.h>
-#include <cairo-ft.h>
 #include "xdg-shell-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "primary-selection-unstable-v1-client-protocol.h"
