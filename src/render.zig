@@ -450,7 +450,10 @@ pub var fontsize: f64 = 0;
 pub var defaultfontsize: f64 = 0;
 var fontsready = false;
 
+var fontconfigready = false;
+
 fn fontinit() void {
+    fontconfigready = true;
     if (c.FcInit() == 0) die("could not init fontconfig.\n", .{});
     if (ftlib == null and c.FT_Init_FreeType(&ftlib) != 0) die("could not init freetype.\n", .{});
 }
@@ -708,9 +711,19 @@ pub fn unloadfonts() void {
     _ = arena.reset(.free_all);
 }
 
+/// Gives back the memory that fontconfig uses. It loads its data again when
+/// another font is needed.
+pub fn idle() void {
+    if (!fontconfigready) return;
+    fontconfigready = false;
+    c.FcFini();
+    _ = c.malloc_trim(0);
+}
+
 fn stylefont(style: usize) *Font {
     if (fonts[style]) |f| return f;
     fonts[style] = fonts[0];
+    fontinit();
 
     const pat = stylepattern(style) orelse return fonts[0].?;
     defer c.FcPatternDestroy(pat);
@@ -727,6 +740,7 @@ fn stylefont(style: usize) *Font {
 
 // Opens the next spare font from the config for this style.
 fn nextspare(style: usize) ?*Font {
+    if (spares[style] < config.font2.len) fontinit();
     while (spares[style] < config.font2.len) {
         const name = config.font2[spares[style]];
         spares[style] += 1;
@@ -755,6 +769,7 @@ fn tryfont(f: *Font, rune: Rune) ?Mapped {
 
 // Asks fontconfig for a font that has rune and uses it if it can draw it.
 fn findfont(rune: Rune, style: usize, wantcolor: bool) ?Mapped {
+    fontinit();
     const pat = stylepattern(style) orelse return null;
     defer c.FcPatternDestroy(pat);
     const chars = c.FcCharSetCreate();

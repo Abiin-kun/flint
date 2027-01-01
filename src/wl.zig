@@ -206,6 +206,13 @@ fn setminsize() void {
     c.xdg_toplevel_set_min_size(toplevel, win.cw + 2 * config.borderpx, win.ch + 2 * config.borderpx);
 }
 
+/// Gives back what is only good for drawing often.
+pub fn idle() void {
+    for (&buffers) |*b| {
+        if (b != front and b.wlbuf != null and !b.busy) destroybuf(b);
+    }
+}
+
 pub fn settitle(title: [*:0]const u8) void {
     if (toplevel) |t| c.xdg_toplevel_set_title(t, title);
 }
@@ -888,12 +895,11 @@ fn xsurface_configure(_: ?*anyopaque, xs: ?*c.struct_xdg_surface, serial: u32) c
     c.xdg_surface_ack_configure(xs, serial);
     configured = true;
     if (!running) return;
-    // A commit has to follow either way.
-    mustcommit = true;
-    be.drawnow = true;
     const w = if (want_w > 0) want_w else win.w;
     const h = if (want_h > 0) want_h else win.h;
-    if (w != win.w or h != win.h) be.resize(w, h);
+    if (w != win.w or h != win.h) return be.resize(w, h);
+    // The answer only takes effect with a commit, even of nothing new.
+    if (!mustcommit) c.wl_surface_commit(surface);
 }
 
 const xsurface_listener = c.struct_xdg_surface_listener{ .configure = xsurface_configure };

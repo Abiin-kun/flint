@@ -494,11 +494,19 @@ pub var activity = false;
 /// The window can be drawn to again after an attempt to do so failed.
 pub var drawnow = false;
 
+// After this long without anything to do, memory that only helps while busy is
+// given back.
+const IDLE = 3000 * ms_;
+
 pub fn run(comptime B: type, ttyfd: c_int) noreturn {
-    var timeout: i64 = -1;
+    const never = std.math.maxInt(i64);
+    // When to go on even if nothing happens.
+    var next: i64 = never;
     var drawing = false;
     var trigger: i64 = 0;
     var lastblink: i64 = clock();
+    var lastactive = lastblink;
+    var idle = false;
     while (true) {
         if (takereload()) reload();
 
@@ -507,8 +515,22 @@ pub fn run(comptime B: type, ttyfd: c_int) noreturn {
         if (flint.ttypending()) fds[0].events |= c.POLLOUT;
         fds[1] = .{ .fd = flint.wakefd, .events = c.POLLIN, .revents = 0 };
         const nfds = 2 + B.prepare(fds[2..]);
-        if (activity or drawnow) timeout = 0;
-        const ms: c_int = if (timeout < 0) -1 else @intCast(@min(@divTrunc(timeout + ms_ - 1, ms_), 1 << 30));
+        if (activity or drawnow) next = 0;
+        var until = next;
+        const before = clock();
+        if (!idle) {
+            if (before < lastactive + IDLE) {
+                until = @min(until, lastactive + IDLE);
+            } else if (next != 0) {
+                idle = true;
+                render.idle();
+                B.idle();
+            }
+        }
+        const ms: c_int = if (until == never)
+            -1
+        else
+            @intCast(std.math.clamp(@divTrunc(until - before + ms_ - 1, ms_), 0, 1 << 30));
         const n = c.poll(&fds, @intCast(nfds), ms);
         if (n < 0) {
             if (flint.errno() != c.EINTR) flint.die("poll failed: {s}\n", .{flint.strerr()});
@@ -527,7 +549,11 @@ pub fn run(comptime B: type, ttyfd: c_int) noreturn {
 
         const active = activity;
         activity = false;
-        if (n > 0 and !active and !drawnow and !flint.smoothactive()) continue;
+        if (now < next and !active and !drawnow and !flint.smoothactive()) continue;
+        if (active or drawnow) {
+            lastactive = now;
+            idle = false;
+        }
         const animating = flint.smoothstep();
         if (active and !animating) {
             if (!drawing) {
@@ -539,25 +565,24 @@ pub fn run(comptime B: type, ttyfd: c_int) noreturn {
             }
             const waited = @as(f64, @floatFromInt(now - trigger)) / ms_;
             const left = (config.maxlatency - waited) / @max(config.maxlatency, 0.001) * config.minlatency;
-            timeout = @intFromFloat(left * ms_);
-            if (timeout > 0 and !drawnow) continue;
+            next = now + @as(i64, @intFromFloat(left * ms_));
+            if (next > now and !drawnow) continue;
         }
 
-        timeout = -1;
+        next = never;
         const blinks = render.cursorblinks() and isSet(MODE_FOCUSED) and !isSet(MODE_HIDE);
         if (config.blinktimeout != 0 and (blinks or flint.tblinks())) {
             const every = @as(i64, config.blinktimeout) * ms_;
-            timeout = every - (now - lastblink);
-            if (timeout <= 0) {
+            if (now - lastblink >= every) {
                 win.mode ^= MODE_BLINK;
                 flint.tblinkdirt();
                 lastblink = now;
-                timeout = every;
             }
+            next = lastblink + every;
         } else {
             win.mode &= ~MODE_BLINK;
         }
-        if (flint.smoothactive()) timeout = if (timeout < 0) 8 * ms_ else @min(timeout, 8 * ms_);
+        if (flint.smoothactive()) next = @min(next, now + 8 * ms_);
         drawnow = false;
         flint.draw();
         drawing = false;

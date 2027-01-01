@@ -139,7 +139,7 @@ after changing them.
 | --- | --- |
 | <kbd>ctrl</kbd>+<kbd>shift</kbd>+<kbd>c</kbd> / <kbd>v</kbd> | copy / paste clipboard |
 | <kbd>shift</kbd>+<kbd>insert</kbd> | paste clipboard |
-| select / right click | copy / paste primary selection |
+| select / middle or right click | copy / paste primary selection |
 | <kbd>alt</kbd>+<kbd>k</kbd> / <kbd>j</kbd>, <kbd>alt</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd> | scroll up / down one line |
 | <kbd>alt</kbd>+<kbd>u</kbd> / <kbd>d</kbd>, <kbd>shift</kbd>+<kbd>pgup</kbd> / <kbd>pgdn</kbd> | scroll up / down a page |
 | mouse wheel | scroll |
