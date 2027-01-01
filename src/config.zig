@@ -29,8 +29,8 @@ pub var tripleclicktimeout: u32 = 600;
 
 pub var allowaltscreen = true;
 
-pub var minlatency: f64 = 8;
-pub var maxlatency: f64 = 33;
+pub var minlatency: f64 = 2;
+pub var maxlatency: f64 = 16;
 
 pub var blinktimeout: u32 = 800;
 
@@ -106,6 +106,7 @@ const MODKEY = c.Mod1Mask;
 const TERMMOD = c.Mod4Mask | c.ShiftMask;
 
 pub const mkeys = [_]flint.MouseKey{
+    x.mousekey(c.Button2, XK_ANY_MOD, x.selpaste, .{ .i = 0 }),
     x.mousekey(c.Button4, XK_NO_MOD, flint.wheelup, .{ .i = mousescrollincrement }),
     x.mousekey(c.Button5, XK_NO_MOD, flint.wheeldown, .{ .i = mousescrollincrement }),
     x.mousekey(c.Button4, c.Mod4Mask, x.zoom, .{ .f = 1 }),
@@ -134,7 +135,6 @@ pub const shortcuts = [_]x.Shortcut{
     shortcut(c.ControlMask | c.ShiftMask, c.XK_C, x.clipcopy, .{ .i = 0 }),
     shortcut(c.ShiftMask, c.XK_Insert, x.clippaste, .{ .i = 0 }),
     shortcut(c.ControlMask | c.ShiftMask, c.XK_V, x.clippaste, .{ .i = 0 }),
-    shortcut(XK_ANY_MOD, c.Button2, x.selpaste, .{ .i = 0 }),
     shortcut(MODKEY, c.XK_Num_Lock, x.numlock, .{ .i = 0 }),
     shortcut(c.ControlMask | c.ShiftMask, c.XK_U, flint.iso14755, .{ .i = 0 }),
     shortcut(c.ShiftMask, c.XK_Page_Up, flint.kscrollup, .{ .i = -1 }),

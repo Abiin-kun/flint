@@ -10,6 +10,10 @@ const wl = if (build_options.wayland) @import("wl.zig") else struct {};
 
 const die = flint.die;
 
+// A signal stack would sit in every thread's memory, and only helps to print
+// a trace after a stack overflow.
+pub const std_options: std.Options = .{ .signal_stack_size = null };
+
 fn usage() noreturn {
     const a = std.mem.span(be.argv0);
     die("usage: {s} [-aiv] [-c class] [-f font] [-g geometry]" ++
@@ -31,6 +35,39 @@ fn eargf(args: *[*:null]?[*:0]u8, argc: *c_int, i: usize, brk: *bool) [*:0]u8 {
     argc.* -= 1;
     args.* += 1;
     return args.*[0].?;
+}
+
+// Reads a size and position like 80x24+0-0, where each part is optional.
+fn parsegeometry(s_in: []const u8) c_int {
+    var s = s_in;
+    var mask: c_int = 0;
+    if (s.len > 0 and s[0] == '=') s = s[1..];
+    if (number(&s)) |w| {
+        config.cols = w;
+        mask |= c.WidthValue;
+    }
+    if (s.len > 0 and (s[0] == 'x' or s[0] == 'X')) {
+        s = s[1..];
+        config.rows = number(&s) orelse return 0;
+        mask |= c.HeightValue;
+    }
+    inline for (.{ &be.geom_x, &be.geom_y }, .{ c.XValue, c.YValue }, .{ c.XNegative, c.YNegative }) |out, has, neg| {
+        if (s.len == 0) return mask;
+        const minus = s[0] == '-';
+        if (!minus and s[0] != '+') return 0;
+        s = s[1..];
+        const v: c_int = @intCast(@min(number(&s) orelse return 0, 1 << 20));
+        out.* = if (minus) -v else v;
+        mask |= has | @as(c_int, if (minus) neg else 0);
+    }
+    return mask;
+}
+
+fn number(s: *[]const u8) ?c_uint {
+    var n: usize = 0;
+    while (n < s.len and std.ascii.isDigit(s.*[n])) n += 1;
+    defer s.* = s.*[n..];
+    return std.fmt.parseInt(c_uint, s.*[0..n], 10) catch null;
 }
 
 fn envis(name: [*:0]const u8, value: []const u8) bool {
@@ -79,7 +116,7 @@ pub export fn main(argc_in: c_int, argv_in: [*:null]?[*:0]u8) callconv(.c) c_int
                     break :argloop;
                 },
                 'f' => be.opt_font = eargf(&args, &argc, i, &brk),
-                'g' => be.geom_mask = c.XParseGeometry(eargf(&args, &argc, i, &brk), &be.geom_x, &be.geom_y, &config.cols, &config.rows),
+                'g' => be.geom_mask = parsegeometry(std.mem.span(eargf(&args, &argc, i, &brk))),
                 'i' => be.opt_fixed = true,
                 'o' => be.opt_io = eargf(&args, &argc, i, &brk),
                 'l' => be.opt_line = eargf(&args, &argc, i, &brk),
@@ -99,9 +136,12 @@ pub export fn main(argc_in: c_int, argv_in: [*:null]?[*:0]u8) callconv(.c) c_int
 
     _ = c.setlocale(c.LC_CTYPE, "");
     conffile.load();
-    config.cols = @max(config.cols, 1);
-    config.rows = @max(config.rows, 1);
+    config.cols = std.math.clamp(config.cols, 1, 4096);
+    config.rows = std.math.clamp(config.rows, 1, 4096);
+    flint.wakeinit();
     _ = c.signal(c.SIGUSR1, &be.reloadhandler);
+    // Programs that flint writes to may go away at any time.
+    _ = c.signal(c.SIGPIPE, c.SIG_IGN);
 
     if (build_options.wayland and wantwayland()) {
         be.kind = .wayland;

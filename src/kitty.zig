@@ -12,10 +12,12 @@ const MAX_PLACE_DIM = 8192;
 const Stored = struct {
     id: u32,
     number: u32,
-    w: u32,
-    h: u32,
-    pixels: [*]u32,
+    pixmap: *be.Pixmap,
     serial: u64,
+
+    fn bytes(s: *const Stored) usize {
+        return @as(usize, s.pixmap.w) * s.pixmap.h * 4;
+    }
 };
 
 var store: [MAX_STORED]Stored = undefined;
@@ -101,15 +103,49 @@ fn parsecmd(ctrl: []const u8) Cmd {
     return cmd;
 }
 
-fn b64val(ch: u8) ?u32 {
-    return switch (ch) {
-        'A'...'Z' => ch - 'A',
-        'a'...'z' => ch - 'a' + 26,
-        '0'...'9' => ch - '0' + 52,
-        '+' => 62,
-        '/' => 63,
-        else => null,
+const b64vals = blk: {
+    var t: [256]u8 = @splat(0xff);
+    for ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", 0..) |ch, i| t[ch] = i;
+    break :blk t;
+};
+
+const Bytes = @Vector(32, u8);
+const Words = @Vector(8, u32);
+
+inline fn inrange(v: Bytes, lo: u8, hi: u8) @Vector(32, bool) {
+    return v -% @as(Bytes, @splat(lo)) <= @as(Bytes, @splat(hi - lo));
+}
+
+// Decodes 32 characters to 24 bytes, and writes 8 more. Returns false if any
+// of them is not a base64 digit.
+inline fn b64decode32(in: *const [32]u8, out: *[32]u8) bool {
+    const v: Bytes = in.*;
+    const none: Bytes = @splat(0);
+    const upper = inrange(v, 'A', 'Z');
+    const lower = inrange(v, 'a', 'z');
+    const digit = inrange(v, '0', '9');
+    const plus = v == @as(Bytes, @splat('+'));
+    const slash = v == @as(Bytes, @splat('/'));
+    // What to add to get the value. It is never 0 for a digit.
+    const add = @select(u8, upper, @as(Bytes, @splat(256 - 'A')), none) |
+        @select(u8, lower, @as(Bytes, @splat(256 + 26 - 'a')), none) |
+        @select(u8, digit, @as(Bytes, @splat(52 - '0')), none) |
+        @select(u8, plus, @as(Bytes, @splat(62 - '+')), none) |
+        @select(u8, slash, @as(Bytes, @splat(63 - '/')), none);
+    if (@reduce(.Or, add == none)) return false;
+    const x: Words = @bitCast(v +% add);
+    const six: Words = @splat(0x3f);
+    const y = (x & six) << @splat(18) | (x >> @splat(8) & six) << @splat(12) |
+        (x >> @splat(16) & six) << @splat(6) | x >> @splat(24);
+    const order = comptime blk: {
+        var t: [32]i32 = @splat(0);
+        for (0..8) |i| {
+            for (0..3) |k| t[i * 3 + k] = @intCast(i * 4 + 2 - k);
+        }
+        break :blk t;
     };
+    out.* = @shuffle(u8, @as(Bytes, @bitCast(y)), undefined, order);
+    return true;
 }
 
 fn payreset() void {
@@ -121,7 +157,7 @@ fn payreset() void {
 
 fn payappend(in: []const u8) void {
     if (payoverflow) return;
-    const need = paylen + in.len / 4 * 3 + 3;
+    const need = paylen + in.len / 4 * 3 + 32;
     if (need > MAX_PAYLOAD) {
         payoverflow = true;
         return;
@@ -131,8 +167,15 @@ fn payappend(in: []const u8) void {
         payload = flint.xrealloc(u8, payload, paycap);
     }
     const out = payload.?;
-    for (in) |ch| {
-        const v = b64val(ch) orelse continue;
+    var i: usize = 0;
+    while (i < in.len) : (i += 1) {
+        while (b64bits == 0 and in.len - i >= 32 and b64decode32(in[i..][0..32], out[paylen..][0..32])) {
+            i += 32;
+            paylen += 24;
+        }
+        if (i == in.len) break;
+        const v = b64vals[in[i]];
+        if (v == 0xff) continue;
         b64acc = (b64acc << 6) | v;
         b64bits += 6;
         if (b64bits >= 8) {
@@ -240,9 +283,9 @@ fn transmit(cmd: Cmd) void {
         data = inflated.?;
     }
 
-    var img = decode(cmd, data) catch |e| return respond(cmd, id, e);
+    const pixmap = decode(cmd, data) catch |e| return respond(cmd, id, e);
     if (cmd.a == 'q') {
-        c.free(img.pixels);
+        pixmap.unref();
         return respond(cmd, id, null);
     }
 
@@ -251,9 +294,7 @@ fn transmit(cmd: Cmd) void {
         nextid +%= 1;
         if (nextid == 0) nextid = 0xF0000000;
     }
-    img.id = id;
-    img.number = cmd.I;
-    storeimage(img);
+    storeimage(id, cmd.I, pixmap);
 
     if (cmd.a == 'T') {
         place(id, cmd) catch |e| return respond(cmd, id, e);
@@ -345,13 +386,71 @@ fn inflate(cmd: Cmd, data: []const u8) Err![]u8 {
     return Err.EFBIG;
 }
 
-fn premul(r: u32, g: u32, b: u32, a: u32) u32 {
-    if (a == 0) return 0;
-    if (a == 255) return 0xff000000 | r << 16 | g << 8 | b;
-    return a << 24 | ((r * a + 127) / 255) << 16 | ((g * a + 127) / 255) << 8 | ((b * a + 127) / 255);
+// Turns 8 pixels with red first into ours, premultiplied.
+inline fn convert8(rgba: Bytes) Words {
+    const order = comptime blk: {
+        var t: [32]i32 = undefined;
+        for (0..8) |i| {
+            for ([_]i32{ 2, 1, 0, 3 }, 0..) |k, j| t[i * 4 + j] = @as(i32, @intCast(i * 4)) + k;
+        }
+        break :blk t;
+    };
+    const v: Words = @bitCast(@shuffle(u8, rgba, undefined, order));
+    const a = v >> @splat(24);
+    if (@reduce(.And, a == @as(Words, @splat(255)))) return v;
+    // The top byte becomes that of the alpha times 1.
+    const pairs: Words = @splat(0xff00ff);
+    const half: Words = @splat(0x800080);
+    const rb = (v & pairs) * a + half;
+    const ag = ((v >> @splat(8) & @as(Words, @splat(0xff))) | @as(Words, @splat(0xff0000))) * a + half;
+    return ((rb + (rb >> @splat(8) & pairs)) >> @splat(8) & pairs) |
+        ((ag + (ag >> @splat(8) & pairs)) & @as(Words, @splat(0xff00ff00)));
 }
 
-fn decode(cmd: Cmd, data: []const u8) Err!Stored {
+fn convert(px: [*]u32, data: []const u8, n: usize, bpp: usize) void {
+    const spread = comptime blk: {
+        var t: [32]i32 = undefined;
+        for (0..8) |i| {
+            for (0..3) |k| t[i * 4 + k] = @intCast(i * 3 + k);
+            t[i * 4 + 3] = -1;
+        }
+        break :blk t;
+    };
+    var i: usize = 0;
+    while (i < n) : (i += 8) {
+        var buf: [32]u8 = @splat(0);
+        const rest = data[i * bpp ..];
+        // It reads 32 bytes either way.
+        const in: Bytes = if (rest.len >= 32) rest[0..32].* else blk: {
+            @memcpy(buf[0..rest.len], rest);
+            break :blk buf;
+        };
+        const out: [8]u32 = convert8(if (bpp == 4) in else @shuffle(u8, in, @as(@Vector(1, u8), .{255}), spread));
+        if (n - i >= 8) px[i..][0..8].* = out else @memcpy(px[i..n], out[0 .. n - i]);
+    }
+}
+
+pub const Png = struct { px: [*]u32, w: u32, h: u32 };
+
+/// Decodes a PNG to memory from malloc.
+pub fn decodepng(data: []const u8, premultiplied: bool) ?Png {
+    var img = std.mem.zeroes(c.png_image);
+    img.version = c.PNG_IMAGE_VERSION;
+    if (c.png_image_begin_read_from_memory(&img, data.ptr, data.len) == 0) return null;
+    defer c.png_image_free(&img);
+    const n = @as(usize, img.width) * img.height;
+    if (n == 0 or img.width > MAX_DIM or img.height > MAX_DIM) return null;
+    img.format = if (premultiplied) c.PNG_FORMAT_RGBA else c.PNG_FORMAT_BGRA;
+    const px = flint.xmalloc(u32, n);
+    if (c.png_image_finish_read(&img, null, px, 0, null) == 0) {
+        c.free(px);
+        return null;
+    }
+    if (premultiplied) convert(px, std.mem.sliceAsBytes(px[0..n]), n, 4);
+    return .{ .px = px, .w = img.width, .h = img.height };
+}
+
+fn decode(cmd: Cmd, data: []const u8) Err!*be.Pixmap {
     switch (cmd.f) {
         24, 32 => {
             const w = cmd.s;
@@ -362,47 +461,12 @@ fn decode(cmd: Cmd, data: []const u8) Err!Stored {
             const n = @as(usize, w) * h;
             if (data.len < n * bpp) return Err.ENODATA;
             const px = flint.xmalloc(u32, n);
-            for (0..n) |i| {
-                const p = data[i * bpp ..];
-                const a: u32 = if (bpp == 4) p[3] else 255;
-                px[i] = premul(p[0], p[1], p[2], a);
-            }
-            return .{ .id = 0, .number = 0, .w = w, .h = h, .pixels = px, .serial = 0 };
+            convert(px, data[0 .. n * bpp], n, bpp);
+            return .create(px, w, h);
         },
         100 => {
-            if (data.len > std.math.maxInt(c_int)) return Err.EFBIG;
-            const im = c.gdImageCreateFromPngPtr(@intCast(data.len), @constCast(data.ptr));
-            if (im == null) return Err.EINVAL;
-            defer c.gdImageDestroy(im);
-            const w: u32 = @intCast(im.*.sx);
-            const h: u32 = @intCast(im.*.sy);
-            if (w == 0 or h == 0) return Err.EINVAL;
-            if (w > MAX_DIM or h > MAX_DIM) return Err.EFBIG;
-            const px = flint.xmalloc(u32, @as(usize, w) * h);
-            for (0..h) |y| {
-                for (0..w) |xx| {
-                    const p = c.gdImageGetPixel(im, @intCast(xx), @intCast(y));
-                    var r: c_int = undefined;
-                    var g: c_int = undefined;
-                    var b: c_int = undefined;
-                    var a: c_int = undefined;
-                    if (im.*.trueColor != 0) {
-                        r = (p >> 16) & 0xff;
-                        g = (p >> 8) & 0xff;
-                        b = p & 0xff;
-                        a = (p >> 24) & 0x7f;
-                    } else {
-                        const pi: usize = @intCast(p);
-                        r = im.*.red[pi];
-                        g = im.*.green[pi];
-                        b = im.*.blue[pi];
-                        a = im.*.alpha[pi];
-                    }
-                    const alpha: u32 = @intCast(@divTrunc((127 - a) * 255 + 63, 127));
-                    px[y * w + xx] = premul(@intCast(r), @intCast(g), @intCast(b), alpha);
-                }
-            }
-            return .{ .id = 0, .number = 0, .w = w, .h = h, .pixels = px, .serial = 0 };
+            const png = decodepng(data, true) orelse return Err.EINVAL;
+            return .create(png.px, png.w, png.h);
         },
         else => return Err.EINVAL,
     }
@@ -410,13 +474,13 @@ fn decode(cmd: Cmd, data: []const u8) Err!Stored {
 
 fn storedbytes() usize {
     var n: usize = 0;
-    for (store[0..nstore]) |s| n += @as(usize, s.w) * s.h * 4;
+    for (store[0..nstore]) |s| n += s.bytes();
     return n;
 }
 
 fn dropstored(i: usize, withplacements: bool) void {
     const id = store[i].id;
-    c.free(store[i].pixels);
+    store[i].pixmap.unref();
     std.mem.copyForwards(Stored, store[i .. nstore - 1], store[i + 1 .. nstore]);
     nstore -= 1;
     if (withplacements) {
@@ -460,54 +524,70 @@ fn findnumber(number: u32) ?*Stored {
     return best;
 }
 
-fn storeimage(img_in: Stored) void {
-    var img = img_in;
+fn storeimage(id: u32, number: u32, pixmap: *be.Pixmap) void {
     for (store[0..nstore], 0..) |s, i| {
-        if (s.id == img.id) {
+        if (s.id == id) {
             dropstored(i, true);
             break;
         }
     }
-    evict(@as(usize, img.w) * img.h * 4);
+    const img = Stored{ .id = id, .number = number, .pixmap = pixmap, .serial = serial + 1 };
+    evict(img.bytes());
     serial += 1;
-    img.serial = serial;
     store[nstore] = img;
     nstore += 1;
 }
 
-fn sample(src: *const Stored, fx: f32, fy: f32) u32 {
-    const maxx: f32 = @floatFromInt(src.w - 1);
-    const maxy: f32 = @floatFromInt(src.h - 1);
-    const xx = std.math.clamp(fx, 0, maxx);
-    const yy = std.math.clamp(fy, 0, maxy);
-    const x0: u32 = @intFromFloat(@floor(xx));
-    const y0: u32 = @intFromFloat(@floor(yy));
-    const x1 = @min(x0 + 1, src.w - 1);
-    const y1 = @min(y0 + 1, src.h - 1);
-    const tx = xx - @as(f32, @floatFromInt(x0));
-    const ty = yy - @as(f32, @floatFromInt(y0));
-    const p00 = src.pixels[y0 * src.w + x0];
-    const p10 = src.pixels[y0 * src.w + x1];
-    const p01 = src.pixels[y1 * src.w + x0];
-    const p11 = src.pixels[y1 * src.w + x1];
-    var out: u32 = 0;
-    inline for (.{ 0, 8, 16, 24 }) |sh| {
-        const a: f32 = @floatFromInt((p00 >> sh) & 0xff);
-        const b: f32 = @floatFromInt((p10 >> sh) & 0xff);
-        const cc: f32 = @floatFromInt((p01 >> sh) & 0xff);
-        const d: f32 = @floatFromInt((p11 >> sh) & 0xff);
-        const top = a + (b - a) * tx;
-        const bot = cc + (d - cc) * tx;
-        const v: u32 = @intFromFloat(@round(top + (bot - top) * ty));
-        const vv: u32 = @min(v, 255);
-        out |= vv << sh;
+// Where a pixel of a scaled image comes from: between two pixels, and how
+// much there is of the second one, out of 256.
+const From = struct { a: u32, b: u32, t: u16 };
+
+fn scalemap(from: u32, n: u32, out: u32) []From {
+    const map = flint.xmalloc(From, out)[0..out];
+    const step = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(out));
+    for (map, 0..) |*m, i| {
+        const pos = std.math.clamp((@as(f64, @floatFromInt(i)) + 0.5) * step - 0.5, 0, @as(f64, @floatFromInt(n - 1)));
+        const first: u32 = @intFromFloat(pos);
+        m.* = .{
+            .a = from + first,
+            .b = from + @min(first + 1, n - 1),
+            .t = @intFromFloat((pos - @floor(pos)) * 256),
+        };
     }
-    return out;
+    return map;
+}
+
+fn scaled(img: *const be.Pixmap, sx: u32, sy: u32, sw: u32, sh: u32, dw: u32, dh: u32) *be.Pixmap {
+    const V = @Vector(4, u32);
+    const out = flint.xmalloc(u32, @as(usize, dw) * dh);
+    const cols = scalemap(sx, sw, dw);
+    defer c.free(cols.ptr);
+    const rows = scalemap(sy, sh, dh);
+    defer c.free(rows.ptr);
+    for (rows, 0..) |r, y| {
+        const top = img.px + @as(usize, r.a) * img.w;
+        const bottom = img.px + @as(usize, r.b) * img.w;
+        const ty: V = @splat(r.t);
+        const full: V = @splat(256);
+        for (out[y * dw ..][0..dw], cols) |*o, m| {
+            const tx: V = @splat(m.t);
+            const four = struct {
+                inline fn split(v: u32) V {
+                    return @as(@Vector(4, u8), @bitCast(v));
+                }
+            }.split;
+            const t = four(top[m.a]) * (full - tx) + four(top[m.b]) * tx;
+            const b = four(bottom[m.a]) * (full - tx) + four(bottom[m.b]) * tx;
+            const v = (t * (full - ty) + b * ty + @as(V, @splat(1 << 15))) >> @splat(16);
+            o.* = @bitCast(@as(@Vector(4, u8), @truncate(v)));
+        }
+    }
+    return .create(out, dw, dh);
 }
 
 fn place(id: u32, cmd: Cmd) Err!void {
     if (id == 0) return Err.ENOENT;
-    const img = find(id) orelse return Err.ENOENT;
+    const img = (find(id) orelse return Err.ENOENT).pixmap;
 
     const sx = @min(cmd.x, img.w - 1);
     const sy = @min(cmd.y, img.h - 1);
@@ -518,47 +598,31 @@ fn place(id: u32, cmd: Cmd) Err!void {
     const cell = be.xcellsize();
     const cw: u32 = @intCast(@max(1, cell.w));
     const ch: u32 = @intCast(@max(1, cell.h));
-    var dw: u32 = sw;
-    var dh: u32 = sh;
-    if (cmd.c > 0 and cmd.r > 0) {
-        dw = cmd.c * cw;
-        dh = cmd.r * ch;
-    } else if (cmd.c > 0) {
-        dw = cmd.c * cw;
-        dh = @max(1, @as(u32, @intCast(@as(u64, sh) * dw / sw)));
-    } else if (cmd.r > 0) {
-        dh = cmd.r * ch;
-        dw = @max(1, @as(u32, @intCast(@as(u64, sw) * dh / sh)));
-    }
+    var dw: u64 = sw;
+    var dh: u64 = sh;
+    if (cmd.c > 0) dw = @as(u64, cmd.c) * cw;
+    if (cmd.r > 0) dh = @as(u64, cmd.r) * ch;
+    if (dw > MAX_PLACE_DIM or dh > MAX_PLACE_DIM) return Err.EFBIG;
+    if (cmd.c > 0 and cmd.r == 0) dh = @max(1, sh * dw / sw);
+    if (cmd.r > 0 and cmd.c == 0) dw = @max(1, sw * dh / sh);
     if (dw > MAX_PLACE_DIM or dh > MAX_PLACE_DIM) return Err.EFBIG;
 
-    const out = flint.xmalloc(u32, @as(usize, dw) * dh);
-    defer c.free(out);
-    if (dw == sw and dh == sh) {
-        for (0..dh) |y| {
-            @memcpy(out[y * dw ..][0..dw], img.pixels[(sy + y) * img.w + sx ..][0..dw]);
-        }
-    } else {
-        const scx = @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(dw));
-        const scy = @as(f32, @floatFromInt(sh)) / @as(f32, @floatFromInt(dh));
-        for (0..dh) |y| {
-            const fy = @as(f32, @floatFromInt(sy)) + (@as(f32, @floatFromInt(y)) + 0.5) * scy - 0.5;
-            for (0..dw) |xx| {
-                const fx = @as(f32, @floatFromInt(sx)) + (@as(f32, @floatFromInt(xx)) + 0.5) * scx - 0.5;
-                out[y * dw + xx] = sample(img, fx, fy);
-            }
-        }
-    }
-
-    const ok = flint.placepixels(out, dw, dh, .{
+    var pl = flint.Placement{
         .kid = id,
         .pid = cmd.p,
         .z = cmd.z,
         .xoff = @intCast(@min(cmd.X, cw - 1)),
         .yoff = @intCast(@min(cmd.Y, ch - 1)),
         .cursor = if (cmd.C == 1) .none else .right,
-    });
-    if (!ok) return Err.ENOMEM;
+    };
+    if (dw == sw and dh == sh) {
+        pl.srcx = sx;
+        pl.srcy = sy;
+        pl.srcw = sw;
+        pl.srch = sh;
+        return flint.placeimage(img.ref(), pl);
+    }
+    flint.placeimage(scaled(img, sx, sy, sw, sh, @intCast(dw), @intCast(dh)), pl);
 }
 
 fn delete(cmd: Cmd) void {

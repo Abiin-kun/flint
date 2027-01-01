@@ -1,1824 +1,794 @@
+//! The X11 backend. It draws to memory shared with the X server.
+
 const std = @import("std");
 const c = @import("c");
 const build_options = @import("build_options");
 const flint = @import("flint.zig");
 const config = @import("config.zig");
-const hb = @import("hb.zig").Shaper([*c]c.XftFont, xftlock, xftunlock, c.XftGlyphFontSpec, addextra);
-
-// Glyphs drawn on top of a cell (combining marks), for the specs that the
-// last xmakeglyphfontspecs() call filled.
-const ExtraSpec = struct { idx: usize, spec: c.XftGlyphFontSpec };
-var extras: ?[*]ExtraSpec = null;
-var extralen: usize = 0;
-var extracap: usize = 0;
-var extraowner: usize = 0;
-
-fn addextra(specs: [*]c.XftGlyphFontSpec, i: usize, glyph: c_uint, dx: f64, dy: f64) void {
-    if (extralen >= extracap) {
-        extracap = @max(extracap * 2, 16);
-        extras = flint.xrealloc(ExtraSpec, extras, extracap);
-    }
-    var spec = specs[i];
-    spec.glyph = glyph;
-    spec.x = @intCast(@as(i32, spec.x) + @as(i32, @intFromFloat(@round(dx))));
-    spec.y = @intCast(@as(i32, spec.y) - @as(i32, @intFromFloat(@round(dy))));
-    extras.?[extralen] = .{ .idx = i, .spec = spec };
-    extralen += 1;
-}
-
-fn drawextras(specs: [*]const c.XftGlyphFontSpec, len: i32, fg: *c.XftColor) void {
-    const at = @intFromPtr(specs);
-    if (extralen == 0 or at < extraowner) return;
-    const first = (at - extraowner) / @sizeOf(c.XftGlyphFontSpec);
-    for (extras.?[0..extralen]) |*e| {
-        if (e.idx >= first and e.idx < first + idx(len))
-            c.XftDrawGlyphFontSpec(xw.draw, fg, &e.spec, 1);
-    }
-}
-
-fn xftlock(f: [*c]c.XftFont) c.FT_Face {
-    return c.XftLockFace(f);
-}
-
-fn xftunlock(f: [*c]c.XftFont) void {
-    c.XftUnlockFace(f);
-}
-const boxdraw = @import("boxdraw.zig");
-const conffile = @import("conffile.zig");
-const builtin = @import("builtin");
 const be = @import("backend.zig");
+const render = @import("render.zig");
+const kitty = @import("kitty.zig");
+const dynlib = @import("dynlib.zig");
 
-const Glyph = flint.Glyph;
-const Line = flint.Line;
-const Rune = flint.Rune;
 const Arg = flint.Arg;
 const die = flint.die;
-const between = flint.between;
-const limit = flint.limit;
-const timediff = flint.timediff;
-
-const MODE_VISIBLE = be.MODE_VISIBLE;
-const MODE_FOCUSED = be.MODE_FOCUSED;
-const MODE_REVERSE = be.MODE_REVERSE;
-const MODE_KBDLOCK = be.MODE_KBDLOCK;
-const MODE_HIDE = be.MODE_HIDE;
-const MODE_BLINK = be.MODE_BLINK;
-const MODE_FOCUS = be.MODE_FOCUS;
-const MODE_BRCKTPASTE = be.MODE_BRCKTPASTE;
-const MODE_NUMLOCK = be.MODE_NUMLOCK;
-const MODE_MOUSE = be.MODE_MOUSE;
-
-const XEMBED_FOCUS_IN = 4;
-const XEMBED_FOCUS_OUT = 5;
-
-inline fn isSet(flag: u32) bool {
-    return (win.mode & flag) != 0;
-}
-
-inline fn truered(v: u32) u16 {
-    return @truncate((v & 0xff0000) >> 8);
-}
-inline fn truegreen(v: u32) u16 {
-    return @truncate(v & 0xff00);
-}
-inline fn trueblue(v: u32) u16 {
-    return @truncate((v & 0xff) << 8);
-}
+const win = &render.win;
 
 inline fn idx(i: anytype) usize {
     return @intCast(i);
 }
 
-const TermWindow = struct {
-    tw: i32 = 0,
-    th: i32 = 0,
-    w: i32 = 0,
-    h: i32 = 0,
-    hborderpx: i32 = 0,
-    vborderpx: i32 = 0,
-    ch: i32 = 0,
-    cw: i32 = 0,
-    cyo: i32 = 0,
-    mode: u32 = 0,
-    cursor: i32 = 0,
+inline fn isSet(flag: u32) bool {
+    return render.isSet(flag);
+}
+
+// Loaded at run time, so that Wayland sessions do without it.
+const Xlib = struct {
+    XAllocSizeHints: *const @TypeOf(c.XAllocSizeHints),
+    XChangeProperty: *const @TypeOf(c.XChangeProperty),
+    XChangeWindowAttributes: *const @TypeOf(c.XChangeWindowAttributes),
+    XConnectionNumber: *const @TypeOf(c.XConnectionNumber),
+    XConvertSelection: *const @TypeOf(c.XConvertSelection),
+    XCreateColormap: *const @TypeOf(c.XCreateColormap),
+    XCreateFontCursor: *const @TypeOf(c.XCreateFontCursor),
+    XCreateGC: *const @TypeOf(c.XCreateGC),
+    XCreateIC: *const @TypeOf(c.XCreateIC),
+    XCreateImage: *const @TypeOf(c.XCreateImage),
+    XCreateWindow: *const @TypeOf(c.XCreateWindow),
+    XDefaultScreen: *const @TypeOf(c.XDefaultScreen),
+    XDefineCursor: *const @TypeOf(c.XDefineCursor),
+    XDeleteProperty: *const @TypeOf(c.XDeleteProperty),
+    XDisplayHeight: *const @TypeOf(c.XDisplayHeight),
+    XDisplayHeightMM: *const @TypeOf(c.XDisplayHeightMM),
+    XDisplayWidth: *const @TypeOf(c.XDisplayWidth),
+    XFilterEvent: *const @TypeOf(c.XFilterEvent),
+    XFlush: *const @TypeOf(c.XFlush),
+    XFree: *const @TypeOf(c.XFree),
+    XGetDefault: *const @TypeOf(c.XGetDefault),
+    XGetSelectionOwner: *const @TypeOf(c.XGetSelectionOwner),
+    XGetWMHints: *const @TypeOf(c.XGetWMHints),
+    XGetWindowProperty: *const @TypeOf(c.XGetWindowProperty),
+    XInternAtom: *const @TypeOf(c.XInternAtom),
+    XLookupString: *const @TypeOf(c.XLookupString),
+    XMapWindow: *const @TypeOf(c.XMapWindow),
+    XMatchVisualInfo: *const @TypeOf(c.XMatchVisualInfo),
+    XNextEvent: *const @TypeOf(c.XNextEvent),
+    XOpenDisplay: *const @TypeOf(c.XOpenDisplay),
+    XOpenIM: *const @TypeOf(c.XOpenIM),
+    XPending: *const @TypeOf(c.XPending),
+    XPutImage: *const @TypeOf(c.XPutImage),
+    XRecolorCursor: *const @TypeOf(c.XRecolorCursor),
+    XRegisterIMInstantiateCallback: *const @TypeOf(c.XRegisterIMInstantiateCallback),
+    XResizeWindow: *const @TypeOf(c.XResizeWindow),
+    XMoveWindow: *const @TypeOf(c.XMoveWindow),
+    XRootWindow: *const @TypeOf(c.XRootWindow),
+    XSendEvent: *const @TypeOf(c.XSendEvent),
+    XSetErrorHandler: *const @TypeOf(c.XSetErrorHandler),
+    XSetICFocus: *const @TypeOf(c.XSetICFocus),
+    XSetICValues: *const @TypeOf(c.XSetICValues),
+    XSetIMValues: *const @TypeOf(c.XSetIMValues),
+    XSetLocaleModifiers: *const @TypeOf(c.XSetLocaleModifiers),
+    XSetSelectionOwner: *const @TypeOf(c.XSetSelectionOwner),
+    XSetTextProperty: *const @TypeOf(c.XSetTextProperty),
+    XSetWMHints: *const @TypeOf(c.XSetWMHints),
+    XSetWMProperties: *const @TypeOf(c.XSetWMProperties),
+    XSetWMProtocols: *const @TypeOf(c.XSetWMProtocols),
+    XSync: *const @TypeOf(c.XSync),
+    XUndefineCursor: *const @TypeOf(c.XUndefineCursor),
+    XUnregisterIMInstantiateCallback: *const @TypeOf(c.XUnregisterIMInstantiateCallback),
+    XUnsetICFocus: *const @TypeOf(c.XUnsetICFocus),
+    XVaCreateNestedList: *const @TypeOf(c.XVaCreateNestedList),
+    XkbBell: *const @TypeOf(c.XkbBell),
+    XkbKeycodeToKeysym: *const @TypeOf(c.XkbKeycodeToKeysym),
+    Xutf8LookupString: *const @TypeOf(c.Xutf8LookupString),
+    Xutf8TextListToTextProperty: *const @TypeOf(c.Xutf8TextListToTextProperty),
 };
 
-const XWindow = struct {
-    dpy: ?*c.Display = null,
-    cmap: c.Colormap = 0,
-    win: c.Window = 0,
-    buf: c.Drawable = 0,
-    specbuf: [*]c.XftGlyphFontSpec = undefined,
-    xembed: c.Atom = 0,
-    wmdeletewin: c.Atom = 0,
-    netwmname: c.Atom = 0,
-    netwmicon: c.Atom = 0,
-    netwmiconname: c.Atom = 0,
-    netwmpid: c.Atom = 0,
-    xim: c.XIM = null,
-    xic: c.XIC = null,
-    draw: ?*c.XftDraw = null,
-    vis: [*c]c.Visual = null,
-    attrs: c.XSetWindowAttributes = .{},
-    scr: c_int = 0,
-    isfixed: bool = false,
-    depth: c_int = 0,
-    l: c_int = 0,
-    t: c_int = 0,
-    gm: c_int = 0,
+const Shm = struct {
+    XShmAttach: *const @TypeOf(c.XShmAttach),
+    XShmCreateImage: *const @TypeOf(c.XShmCreateImage),
+    XShmDetach: *const @TypeOf(c.XShmDetach),
+    XShmGetEventBase: *const @TypeOf(c.XShmGetEventBase),
+    XShmPutImage: *const @TypeOf(c.XShmPutImage),
+    XShmQueryExtension: *const @TypeOf(c.XShmQueryExtension),
 };
 
-const XSelection = struct {
-    xtarget: c.Atom = 0,
-    primary: ?[*:0]u8 = null,
-    clipboard: ?[*:0]u8 = null,
-    tclick1: c.struct_timespec = .{},
-    tclick2: c.struct_timespec = .{},
+const Render = struct {
+    XRenderQuerySubpixelOrder: *const @TypeOf(c.XRenderQuerySubpixelOrder),
 };
 
-const Font = struct {
-    height: i32 = 0,
-    width: i32 = 0,
-    ascent: i32 = 0,
-    descent: i32 = 0,
-    badslant: bool = false,
-    badweight: bool = false,
-    lbearing: i16 = 0,
-    rbearing: i16 = 0,
-    match: [*c]c.XftFont = null,
-    set: [*c]c.FcFontSet = null,
-    pattern: ?*c.FcPattern = null,
-};
+var X: Xlib = undefined;
+var xshm: ?Shm = null;
 
-const DC = struct {
-    col: [*]c.XftColor = undefined,
-    collen: usize = 0,
-    font: Font = .{},
-    bfont: Font = .{},
-    ifont: Font = .{},
-    ibfont: Font = .{},
-    gc: c.GC = null,
-};
-
-const XEventHandler = *const fn (*c.XEvent) void;
-
-const handler: [c.LASTEvent]?XEventHandler = blk: {
-    var h: [c.LASTEvent]?XEventHandler = @splat(null);
-    h[c.KeyPress] = kpress;
-    h[c.ClientMessage] = cmessage;
-    h[c.ConfigureNotify] = resize;
-    h[c.VisibilityNotify] = visibility;
-    h[c.UnmapNotify] = unmap;
-    h[c.Expose] = expose;
-    h[c.FocusIn] = focus;
-    h[c.FocusOut] = focus;
-    h[c.MotionNotify] = bmotion;
-    h[c.ButtonPress] = bpress;
-    h[c.ButtonRelease] = brelease;
-    h[c.SelectionNotify] = selnotify;
-    h[c.PropertyNotify] = propnotify;
-    h[c.SelectionRequest] = selrequest;
-    break :blk h;
-};
-
-var dc: DC = .{};
-var xw: XWindow = .{};
-var xsel: XSelection = .{};
-var win: TermWindow = .{};
-
-const FRC_NORMAL = 0;
-const FRC_ITALIC = 1;
-const FRC_BOLD = 2;
-const FRC_ITALICBOLD = 3;
-const FRC_COLOR = 4;
-
-const Fontcache = struct {
-    font: [*c]c.XftFont,
-    flags: i32,
-    unicodep: Rune,
-};
-
-var frc: ?[*]Fontcache = null;
-var frclen: usize = 0;
-var frccap: usize = 0;
-var usedfont: [*:0]const u8 = "";
-var usedfontsize: f64 = 0;
-var defaultfontsize: f64 = 0;
-
-var cursorblinks = false;
-
+var dpy: ?*c.Display = null;
+var scr: c_int = 0;
+var window: c.Window = 0;
+var gc: c.GC = null;
+var vis: c.XVisualInfo = undefined;
+var attrs: c.XSetWindowAttributes = .{};
 var cursor: c.Cursor = 0;
-var xmousefg: c.XColor = .{};
-var xmousebg: c.XColor = .{};
 
-var damage: be.Damage = .{ .full = true };
+var xembed: c.Atom = 0;
+var wmdeletewin: c.Atom = 0;
+var netwmname: c.Atom = 0;
+var netwmiconname: c.Atom = 0;
+var clipboard: c.Atom = 0;
+var utf8string: c.Atom = 0;
+var incr: c.Atom = 0;
+var targets: c.Atom = 0;
 
-inline fn drawrect(color: *const c.XftColor, x: i32, y: i32, w: i32, h: i32) void {
-    if (w > 0 and h > 0) damage.add(y, y + h);
-    c.XftDrawRect(xw.draw, color, x, y, @bitCast(w), @bitCast(h));
+const XEMBED_FOCUS_IN = 4;
+const XEMBED_FOCUS_OUT = 5;
+
+fn atom(name: [*:0]const u8) c.Atom {
+    return X.XInternAtom(dpy, name, 0);
 }
 
-fn internAtom(name: [*:0]const u8) c.Atom {
-    return c.XInternAtom(xw.dpy, name, 0);
+// Drawing.
+
+var image: [*c]c.XImage = null;
+// The memory of image, if the server can read from it directly.
+var shminfo: c.XShmSegmentInfo = .{};
+var isshared = false;
+var shmevent: c_int = -1;
+// The server still reads from it.
+var busy = false;
+var waiting = false;
+var blank = true;
+var shmfailed = false;
+
+fn shmerror(_: ?*c.Display, _: [*c]c.XErrorEvent) callconv(.c) c_int {
+    shmfailed = true;
+    return 0;
 }
 
-pub fn clipcopy(_: *const Arg) void {
-    c.free(xsel.clipboard);
-    xsel.clipboard = null;
-
-    if (xsel.primary) |p| {
-        xsel.clipboard = flint.xstrdup(p);
-        const clipboard = internAtom("CLIPBOARD");
-        _ = c.XSetSelectionOwner(xw.dpy, clipboard, xw.win, c.CurrentTime);
-    }
-}
-
-pub fn clippaste(_: *const Arg) void {
-    const clipboard = internAtom("CLIPBOARD");
-    _ = c.XConvertSelection(xw.dpy, clipboard, xsel.xtarget, clipboard, xw.win, c.CurrentTime);
-}
-
-pub fn selpaste(_: *const Arg) void {
-    _ = c.XConvertSelection(xw.dpy, c.XA_PRIMARY, xsel.xtarget, c.XA_PRIMARY, xw.win, c.CurrentTime);
-}
-
-pub fn numlock(_: *const Arg) void {
-    win.mode ^= MODE_NUMLOCK;
-}
-
-pub fn changealpha(arg: *const Arg) void {
-    if (config.alpha > 1 and arg.f == 2)
-        config.alpha = 1;
-    if ((config.alpha > 0 and arg.f < 0) or (config.alpha < 1 and arg.f > 0))
-        config.alpha += arg.f;
-    if (config.alpha < 0) config.alpha = 0;
-    if (config.alpha > 1) config.alpha = 1;
-
-    xloadcols();
-    flint.redraw();
-}
-
-pub fn zoom(arg: *const Arg) void {
-    const larg = Arg{ .f = @floatCast(usedfontsize + arg.f) };
-    zoomabs(&larg);
-}
-
-pub fn zoomabs(arg: *const Arg) void {
-    xunloadfonts();
-    xloadfonts(usedfont, arg.f);
-    xloadsparefonts();
-    cresize(0, 0);
-    flint.redraw();
-    xhints();
-}
-
-pub fn zoomreset(_: *const Arg) void {
-    if (defaultfontsize > 0) {
-        const larg = Arg{ .f = @floatCast(defaultfontsize) };
-        zoomabs(&larg);
-    }
-}
-
-fn evcol(e: *c.XEvent) i32 {
-    const px = limit(e.xbutton.x - config.borderpx, 0, win.tw - 1);
-    return @divTrunc(px, win.cw);
-}
-
-fn evrow(e: *c.XEvent) i32 {
-    const py = limit(e.xbutton.y - config.borderpx - flint.scrolloffset(), 0, win.th - 1);
-    return @divTrunc(py, win.ch);
-}
-
-fn mousesel(e: *c.XEvent, done: bool) void {
-    var seltype = flint.SEL_REGULAR;
-    const state = e.xbutton.state & ~(@as(u32, c.Button1Mask) | config.forceselmod);
-
-    var t: usize = 1;
-    while (t < config.selmasks.len) : (t += 1) {
-        if (match(config.selmasks[t], state)) {
-            seltype = @intCast(t);
-            break;
-        }
-    }
-    flint.selextend(evcol(e), evrow(e), seltype, done);
-    if (done) setsel(flint.getsel(), e.xbutton.time);
-}
-
-fn mousereport(e: *c.XEvent) void {
-    const ev: be.MouseEvent = switch (e.xbutton.type) {
-        c.MotionNotify => .motion,
-        c.ButtonRelease => .release,
-        else => .press,
-    };
-    be.mousereport(ev, @intCast(e.xbutton.button), e.xbutton.state, evcol(e), evrow(e), win.mode);
-}
-
-fn bpress(e: *c.XEvent) void {
-    if (isSet(MODE_MOUSE) and (e.xbutton.state & config.forceselmod) == 0) {
-        mousereport(e);
-        return;
-    }
-
-    if (flint.tisaltscr()) {
-        for (&config.mshortcuts) |*ms| {
-            if (e.xbutton.button == ms.b and match(ms.mask, e.xbutton.state)) {
-                flint.ttywrite(ms.s, true);
-                return;
-            }
-        }
-    }
-
-    for (&config.mkeys) |*mk| {
-        if (e.xbutton.button == mk.b and match(mk.mask, e.xbutton.state)) {
-            mk.func(&mk.arg);
-            return;
-        }
-    }
-
-    if (e.xbutton.button == c.Button1) {
-        var now: c.struct_timespec = undefined;
-        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
-        var snap: i32 = 0;
-        if (timediff(now, xsel.tclick2) <= @as(f64, @floatFromInt(config.tripleclicktimeout))) {
-            snap = flint.SNAP_LINE;
-        } else if (timediff(now, xsel.tclick1) <= @as(f64, @floatFromInt(config.doubleclicktimeout))) {
-            snap = flint.SNAP_WORD;
-        }
-        xsel.tclick2 = xsel.tclick1;
-        xsel.tclick1 = now;
-
-        flint.selstart(evcol(e), evrow(e), snap);
-    }
-}
-
-fn propnotify(e: *c.XEvent) void {
-    const clipboard = internAtom("CLIPBOARD");
-    const xpev = &e.xproperty;
-    if (xpev.state == c.PropertyNewValue and (xpev.atom == c.XA_PRIMARY or xpev.atom == clipboard))
-        selnotify(e);
-}
-
-fn selnotify(e: *c.XEvent) void {
-    var nitems: c_ulong = 0;
-    var ofs: c_ulong = 0;
-    var rem: c_ulong = 0;
-    var format: c_int = 0;
-    var data: [*c]u8 = null;
-    var typ: c.Atom = 0;
-    var property: c.Atom = c.None;
-
-    const incratom = internAtom("INCR");
-
-    if (e.type == c.SelectionNotify) {
-        property = e.xselection.property;
-    } else if (e.type == c.PropertyNotify) {
-        property = e.xproperty.atom;
-    }
-
-    if (property == c.None) return;
-
-    while (true) {
-        if (c.XGetWindowProperty(xw.dpy, xw.win, property, @intCast(ofs), c.BUFSIZ / 4, c.False, c.AnyPropertyType, &typ, &format, &nitems, &rem, &data) != 0) {
-            std.debug.print("Clipboard allocation failed\n", .{});
-            return;
-        }
-
-        if (e.type == c.PropertyNotify and nitems == 0 and rem == 0) {
-            xw.attrs.event_mask &= ~@as(c_long, c.PropertyChangeMask);
-            _ = c.XChangeWindowAttributes(xw.dpy, xw.win, c.CWEventMask, &xw.attrs);
-        }
-
-        if (typ == incratom) {
-            xw.attrs.event_mask |= c.PropertyChangeMask;
-            _ = c.XChangeWindowAttributes(xw.dpy, xw.win, c.CWEventMask, &xw.attrs);
-
-            _ = c.XDeleteProperty(xw.dpy, xw.win, property);
-            if (data != null) _ = c.XFree(data);
-            if (rem > 0) continue else break;
-        }
-
-        const nbytes: usize = @intCast(nitems * @as(c_ulong, @intCast(format)) / 8);
-        const bytes: []u8 = if (data != null) data[0..nbytes] else &.{};
-        for (bytes) |*b| {
-            if (b.* == '\n') b.* = '\r';
-        }
-
-        if (isSet(MODE_BRCKTPASTE) and ofs == 0) flint.ttywrite("\x1b[200~", false);
-        flint.ttywrite(bytes, true);
-        if (isSet(MODE_BRCKTPASTE) and rem == 0) flint.ttywrite("\x1b[201~", false);
-        if (data != null) _ = c.XFree(data);
-        ofs += nitems * @as(c_ulong, @intCast(format)) / 32;
-        if (rem == 0) break;
-    }
-
-    _ = c.XDeleteProperty(xw.dpy, xw.win, property);
-}
-
-pub fn xclipcopy() void {
-    clipcopy(&Arg{ .i = 0 });
-}
-
-fn selrequest(e: *c.XEvent) void {
-    const xsre = &e.xselectionrequest;
-    var xev: c.XEvent = std.mem.zeroes(c.XEvent);
-    xev.xselection.type = c.SelectionNotify;
-    xev.xselection.requestor = xsre.requestor;
-    xev.xselection.selection = xsre.selection;
-    xev.xselection.target = xsre.target;
-    xev.xselection.time = xsre.time;
-    if (xsre.property == c.None) xsre.property = xsre.target;
-
-    xev.xselection.property = c.None;
-
-    const xa_targets = internAtom("TARGETS");
-    if (xsre.target == xa_targets) {
-        const string: c.Atom = xsel.xtarget;
-        _ = c.XChangeProperty(xsre.display, xsre.requestor, xsre.property, c.XA_ATOM, 32, c.PropModeReplace, @ptrCast(&string), 1);
-        xev.xselection.property = xsre.property;
-    } else if (xsre.target == xsel.xtarget or xsre.target == c.XA_STRING) {
-        const clipboard = internAtom("CLIPBOARD");
-        var seltext: ?[*:0]u8 = undefined;
-        if (xsre.selection == c.XA_PRIMARY) {
-            seltext = xsel.primary;
-        } else if (xsre.selection == clipboard) {
-            seltext = xsel.clipboard;
-        } else {
-            std.debug.print("Unhandled clipboard selection 0x{x}\n", .{xsre.selection});
-            return;
-        }
-        if (seltext) |t| {
-            _ = c.XChangeProperty(xsre.display, xsre.requestor, xsre.property, xsre.target, 8, c.PropModeReplace, t, @intCast(c.strlen(t)));
-            xev.xselection.property = xsre.property;
-        }
-    }
-
-    if (c.XSendEvent(xsre.display, xsre.requestor, 1, 0, &xev) == 0)
-        std.debug.print("Error sending SelectionNotify event\n", .{});
-}
-
-fn setsel(str: ?[*:0]u8, t: c.Time) void {
-    const s = str orelse return;
-
-    c.free(xsel.primary);
-    xsel.primary = s;
-
-    _ = c.XSetSelectionOwner(xw.dpy, c.XA_PRIMARY, xw.win, t);
-    if (c.XGetSelectionOwner(xw.dpy, c.XA_PRIMARY) != xw.win)
-        flint.selclear();
-}
-
-pub fn xsetsel(str: ?[*:0]u8) void {
-    setsel(str, c.CurrentTime);
-}
-
-fn brelease(e: *c.XEvent) void {
-    if (isSet(MODE_MOUSE) and (e.xbutton.state & config.forceselmod) == 0) {
-        mousereport(e);
-        return;
-    }
-    if (e.xbutton.button == c.Button3) {
-        selpaste(&Arg{ .i = 0 });
-    } else if (e.xbutton.button == c.Button1) {
-        mousesel(e, true);
-    }
-}
-
-fn bmotion(e: *c.XEvent) void {
-    if (isSet(MODE_MOUSE) and (e.xbutton.state & config.forceselmod) == 0) {
-        mousereport(e);
-        return;
-    }
-    mousesel(e, false);
-}
-
-fn cresize(width: i32, height: i32) void {
-    if (width != 0) win.w = width;
-    if (height != 0) win.h = height;
-
-    var col = @divTrunc(win.w - 2 * config.borderpx, win.cw);
-    var row = @divTrunc(win.h - 2 * config.borderpx, win.ch);
-    col = @max(1, col);
-    row = @max(1, row);
-
-    flint.tresize(col, row);
-    xresize(col, row);
-    flint.ttyresize(win.tw, win.th);
-}
-
-fn xresize(col: i32, row: i32) void {
-    win.tw = col * win.cw;
-    win.th = row * win.ch;
-
-    _ = c.XFreePixmap(xw.dpy, xw.buf);
-    xw.buf = c.XCreatePixmap(xw.dpy, xw.win, @intCast(win.w), @intCast(win.h), @intCast(xw.depth));
-    c.XftDrawChange(xw.draw, xw.buf);
-    damage.setfull();
-    xclear(0, 0, win.w, win.h);
-
-    xw.specbuf = flint.xrealloc(c.XftGlyphFontSpec, xw.specbuf, idx(col));
-}
-
-inline fn sixd_to_16bit(v: i32) u16 {
-    return if (v == 0) 0 else @intCast(0x3737 + 0x2828 * v);
-}
-
-fn xloadcolor(i: i32, name_in: ?[*:0]const u8, ncolor: *c.XftColor) bool {
-    var color = c.XRenderColor{ .alpha = 0xffff };
-    var name = name_in;
-
-    if (name == null) {
-        if (between(i, 16, 255)) {
-            if (i < 6 * 6 * 6 + 16) {
-                color.red = sixd_to_16bit(@mod(@divTrunc(i - 16, 36), 6));
-                color.green = sixd_to_16bit(@mod(@divTrunc(i - 16, 6), 6));
-                color.blue = sixd_to_16bit(@mod(i - 16, 6));
-            } else {
-                color.red = @intCast(0x0808 + 0x0a0a * (i - (6 * 6 * 6 + 16)));
-                color.green = color.red;
-                color.blue = color.red;
-            }
-            return c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &color, ncolor) != 0;
-        } else {
-            name = config.colorname[idx(i)];
-        }
-    }
-
-    return c.XftColorAllocName(xw.dpy, xw.vis, xw.cmap, name, ncolor) != 0;
-}
-
-var colors_loaded = false;
-
-pub fn xloadcols() void {
-    if (colors_loaded) {
-        for (dc.col[0..dc.collen]) |*cp| c.XftColorFree(xw.dpy, xw.vis, xw.cmap, cp);
+fn freeimage() void {
+    if (image == null) return;
+    if (isshared) {
+        _ = xshm.?.XShmDetach(dpy, &shminfo);
+        _ = X.XSync(dpy, 0);
+        _ = c.shmdt(shminfo.shmaddr);
     } else {
-        dc.collen = @max(config.colorname.len, 256);
-        dc.col = flint.xmalloc(c.XftColor, dc.collen);
+        c.free(image.*.data);
     }
-
-    for (0..dc.collen) |i| {
-        if (!xloadcolor(@intCast(i), null, &dc.col[i])) {
-            if (i < config.colorname.len and config.colorname[i] != null)
-                die("could not allocate color '{s}'\n", .{std.mem.span(config.colorname[i].?)})
-            else
-                die("could not allocate color {d}\n", .{i});
-        }
-    }
-
-    if (be.opt_alpha) |a| config.alpha = c.strtof(a, null);
-    const alpha = limit(config.alpha, 0, 1);
-    const bg = &dc.col[config.defaultbg];
-    bg.color.alpha = @intFromFloat(0xffff * alpha);
-    bg.color.red = @as(u16, @intFromFloat(@as(f32, @floatFromInt(bg.color.red)) * alpha)) & 0xff00;
-    bg.color.green = @as(u16, @intFromFloat(@as(f32, @floatFromInt(bg.color.green)) * alpha)) & 0xff00;
-    bg.color.blue = @as(u16, @intFromFloat(@as(f32, @floatFromInt(bg.color.blue)) * alpha)) & 0xff00;
-    bg.pixel &= 0x00FFFFFF;
-    bg.pixel |= @as(c_ulong, @as(u8, @intFromFloat(0xff * alpha))) << 24;
-    colors_loaded = true;
+    _ = X.XFree(image);
+    image = null;
+    isshared = false;
+    busy = false;
 }
 
-pub fn xsetcolorname(i: i32, name: ?[*:0]const u8) bool {
-    if (i < 0 or i >= dc.collen) return true;
-
-    var ncolor: c.XftColor = undefined;
-    if (!xloadcolor(i, name, &ncolor)) return true;
-
-    c.XftColorFree(xw.dpy, xw.vis, xw.cmap, &dc.col[idx(i)]);
-    dc.col[idx(i)] = ncolor;
-    if (i == config.defaultbg)
-        dc.col[config.defaultbg].color.alpha = @intFromFloat(0xffff * limit(config.alpha, 0, 1));
-
+fn shmimage(w: c_uint, h: c_uint) bool {
+    const shm = xshm orelse return false;
+    image = shm.XShmCreateImage(dpy, vis.visual, @intCast(vis.depth), c.ZPixmap, null, &shminfo, w, h);
+    if (image == null) return false;
+    const size = idx(image.*.bytes_per_line) * h + render.Surface.TAIL * 4;
+    shminfo.shmid = c.shmget(c.IPC_PRIVATE, size, c.IPC_CREAT | 0o600);
+    if (shminfo.shmid >= 0) {
+        const addr = c.shmat(shminfo.shmid, null, 0);
+        if (@intFromPtr(addr) != std.math.maxInt(usize)) {
+            shminfo.shmaddr = @ptrCast(addr);
+            shminfo.readOnly = 0;
+            image.*.data = shminfo.shmaddr;
+            // Fails if the server is on another machine, or in a container.
+            shmfailed = false;
+            const old = X.XSetErrorHandler(&shmerror);
+            _ = shm.XShmAttach(dpy, &shminfo);
+            _ = X.XSync(dpy, 0);
+            _ = X.XSetErrorHandler(old);
+            _ = c.shmctl(shminfo.shmid, c.IPC_RMID, null);
+            if (!shmfailed) {
+                isshared = true;
+                return true;
+            }
+            _ = c.shmdt(addr);
+        } else {
+            _ = c.shmctl(shminfo.shmid, c.IPC_RMID, null);
+        }
+    }
+    _ = X.XFree(image);
+    image = null;
+    xshm = null;
     return false;
 }
 
-fn xclear(x1: i32, y1: i32, x2: i32, y2: i32) void {
-    drawrect(&dc.col[if (isSet(MODE_REVERSE)) config.defaultfg else config.defaultbg], x1, y1, x2 - x1, y2 - y1);
+fn makeimage() void {
+    const w: c_uint = @intCast(win.w);
+    const h: c_uint = @intCast(win.h);
+    if (!shmimage(w, h)) {
+        const data = flint.xmalloc(u32, @as(usize, w) * h + render.Surface.TAIL);
+        image = X.XCreateImage(dpy, vis.visual, @intCast(vis.depth), c.ZPixmap, 0, @ptrCast(data), w, h, 32, @intCast(w * 4));
+        if (image == null) die("could not create an image\n", .{});
+    }
+    if (image.*.bits_per_pixel != 32 or image.*.bytes_per_line != w * 4)
+        die("unsupported display: flint needs 32 bits per pixel\n", .{});
+    image.*.byte_order = if (@import("builtin").cpu.arch.endian() == .little) c.LSBFirst else c.MSBFirst;
+    blank = true;
 }
 
-pub fn xclearborders() void {
-    xclear(0, 0, win.w, config.borderpx);
-    xclear(0, config.borderpx + win.th, win.w, win.h);
+pub fn startdraw() bool {
+    waiting = true;
+    if (!isSet(be.MODE_VISIBLE) or busy) return false;
+    waiting = false;
+    if (image == null) makeimage();
+    if (blank) flint.forgetdrawn();
+    render.begin(.{ .px = @ptrCast(@alignCast(image.*.data)), .w = win.w, .h = win.h }, blank);
+    blank = false;
+    return true;
 }
 
-pub fn xclearwin() void {
-    xclear(0, 0, win.w, win.h);
+pub fn finishdraw() void {
+    var buf: [be.Damage.MAX]be.Damage.Band = undefined;
+    const bands = render.damage.list(win.h, &buf);
+    for (bands, 1..) |b, i| {
+        const w: c_uint = @intCast(win.w);
+        const h: c_uint = @intCast(b[1] - b[0]);
+        if (isshared) {
+            busy = i == bands.len;
+            _ = xshm.?.XShmPutImage(dpy, window, gc, image, 0, b[0], 0, b[0], w, h, @intFromBool(busy));
+        } else {
+            _ = X.XPutImage(dpy, window, gc, image, 0, b[0], 0, b[0], w, h);
+        }
+    }
+    render.damage.clear();
+    _ = X.XFlush(dpy);
 }
 
-fn xhints() void {
+/// The window has a new size.
+pub fn resized() void {
+    freeimage();
+    render.damage.clear();
+    blank = true;
+    be.drawnow = true;
+    hints();
+}
+
+pub fn idle() void {}
+
+fn expose(e: *c.XEvent) void {
+    render.damage.add(e.xexpose.y, e.xexpose.y + e.xexpose.height);
+    be.drawnow = true;
+}
+
+fn visibility(e: *c.XEvent) void {
+    if (e.xvisibility.state == c.VisibilityFullyObscured) {
+        win.mode &= ~be.MODE_VISIBLE;
+    } else {
+        win.mode |= be.MODE_VISIBLE;
+        if (waiting) be.drawnow = true;
+    }
+}
+
+fn unmap(_: *c.XEvent) void {
+    win.mode &= ~be.MODE_VISIBLE;
+}
+
+fn configure(e: *c.XEvent) void {
+    if (e.xconfigure.width != win.w or e.xconfigure.height != win.h)
+        be.resize(e.xconfigure.width, e.xconfigure.height);
+}
+
+// Fonts: what the X resources say about them, like Xft.
+
+fn resource(name: [*:0]const u8) ?[:0]const u8 {
+    const v = X.XGetDefault(dpy, "Xft", name);
+    return if (v == null) null else std.mem.span(@as([*:0]const u8, @ptrCast(v)));
+}
+
+fn resourcebool(s: [:0]const u8) ?bool {
+    var v: c_int = 0;
+    if (c.FcNameConstant(s.ptr, &v) != 0) return v != 0;
+    if (s.len == 0) return null;
+    return switch (std.ascii.toLower(s[0])) {
+        't', 'y', '1' => true,
+        'f', 'n', '0' => false,
+        'o' => s.len > 1 and std.ascii.toLower(s[1]) == 'n',
+        else => null,
+    };
+}
+
+fn resourceint(s: [:0]const u8) ?c_int {
+    var v: c_int = 0;
+    if (c.FcNameConstant(s.ptr, &v) != 0) return v;
+    return std.fmt.parseInt(c_int, s, 10) catch null;
+}
+
+fn subpixelorder() c_int {
+    const r = dynlib.load(Render, &.{ "libXrender.so.1", "libXrender.so" }) orelse return c.FC_RGBA_UNKNOWN;
+    return switch (r.XRenderQuerySubpixelOrder(dpy, scr)) {
+        c.SubPixelHorizontalRGB => c.FC_RGBA_RGB,
+        c.SubPixelHorizontalBGR => c.FC_RGBA_BGR,
+        c.SubPixelVerticalRGB => c.FC_RGBA_VRGB,
+        c.SubPixelVerticalBGR => c.FC_RGBA_VBGR,
+        c.SubPixelNone => c.FC_RGBA_NONE,
+        else => c.FC_RGBA_UNKNOWN,
+    };
+}
+
+pub fn fontdefaults(pat: ?*c.FcPattern) void {
+    var v: c.FcValue = undefined;
+    for ([_][*:0]const u8{ c.FC_ANTIALIAS, c.FC_EMBOLDEN, c.FC_HINTING, c.FC_AUTOHINT }) |name| {
+        if (c.FcPatternGet(pat, name, 0, &v) != c.FcResultNoMatch) continue;
+        const b = resourcebool(resource(name) orelse continue) orelse continue;
+        _ = c.FcPatternAddBool(pat, name, @intFromBool(b));
+    }
+    for ([_][*:0]const u8{ c.FC_HINT_STYLE, c.FC_LCD_FILTER, c.FC_RGBA }) |name| {
+        if (c.FcPatternGet(pat, name, 0, &v) != c.FcResultNoMatch) continue;
+        const n = (if (resource(name)) |s| resourceint(s) else null) orelse
+            (if (std.mem.eql(u8, std.mem.span(name), c.FC_RGBA)) subpixelorder() else continue);
+        _ = c.FcPatternAddInteger(pat, name, n);
+    }
+    if (c.FcPatternGet(pat, c.FC_DPI, 0, &v) == c.FcResultNoMatch) {
+        const mm = @max(X.XDisplayHeightMM(dpy, scr), 1);
+        const screendpi = @as(f64, @floatFromInt(X.XDisplayHeight(dpy, scr))) * 25.4 / @as(f64, @floatFromInt(mm));
+        const dpi = if (resource(c.FC_DPI)) |s| std.fmt.parseFloat(f64, s) catch screendpi else screendpi;
+        _ = c.FcPatternAddDouble(pat, c.FC_DPI, dpi);
+    }
+}
+
+// Selections.
+
+var primary_text: ?[*:0]u8 = null;
+var clipboard_text: ?[*:0]u8 = null;
+// A selection is arriving in parts, each announced by an event.
+var incoming = false;
+var incomingfirst = false;
+
+pub fn clipcopy(_: *const Arg) void {
+    c.free(clipboard_text);
+    clipboard_text = null;
+    const p = primary_text orelse return;
+    clipboard_text = flint.xstrdup(p);
+    _ = X.XSetSelectionOwner(dpy, clipboard, window, c.CurrentTime);
+}
+
+pub fn clippaste(_: *const Arg) void {
+    _ = X.XConvertSelection(dpy, clipboard, utf8string, clipboard, window, c.CurrentTime);
+}
+
+pub fn selpaste(_: *const Arg) void {
+    _ = X.XConvertSelection(dpy, c.XA_PRIMARY, utf8string, c.XA_PRIMARY, window, c.CurrentTime);
+}
+
+var eventtime: c.Time = c.CurrentTime;
+
+/// Takes over s.
+pub fn setsel(s: [*:0]u8) void {
+    c.free(primary_text);
+    primary_text = s;
+    _ = X.XSetSelectionOwner(dpy, c.XA_PRIMARY, window, eventtime);
+    if (X.XGetSelectionOwner(dpy, c.XA_PRIMARY) != window) flint.selclear();
+}
+
+fn propnotify(e: *c.XEvent) void {
+    const p = &e.xproperty;
+    if (incoming and p.state == c.PropertyNewValue and (p.atom == c.XA_PRIMARY or p.atom == clipboard))
+        readselection(p.atom);
+}
+
+fn selnotify(e: *c.XEvent) void {
+    if (e.xselection.property == c.None) return;
+    incoming = false;
+    readselection(e.xselection.property);
+}
+
+fn watchproperties(on: bool) void {
+    if (on) attrs.event_mask |= c.PropertyChangeMask else attrs.event_mask &= ~@as(c_long, c.PropertyChangeMask);
+    _ = X.XChangeWindowAttributes(dpy, window, c.CWEventMask, &attrs);
+}
+
+fn readselection(property: c.Atom) void {
+    var ofs: c_long = 0;
+    while (true) {
+        var nitems: c_ulong = 0;
+        var rem: c_ulong = 0;
+        var format: c_int = 0;
+        var typ: c.Atom = 0;
+        var data: [*c]u8 = null;
+        if (X.XGetWindowProperty(dpy, window, property, ofs, 64 << 10, 0, c.AnyPropertyType, &typ, &format, &nitems, &rem, &data) != 0) {
+            std.debug.print("could not read the selection\n", .{});
+            return;
+        }
+        defer if (data != null) {
+            _ = X.XFree(data);
+        };
+
+        if (typ == incr) {
+            // Deleting it asks for the first part.
+            incoming = true;
+            incomingfirst = true;
+            watchproperties(true);
+            break;
+        }
+        const bytes: []u8 = if (data != null and format == 8) data[0..nitems] else &.{};
+        if (!incoming) {
+            be.paste(bytes, ofs == 0, rem == 0);
+        } else if (bytes.len > 0) {
+            be.paste(bytes, incomingfirst, false);
+            incomingfirst = false;
+        } else if (ofs == 0) {
+            if (!incomingfirst) be.paste(&.{}, false, true);
+            incoming = false;
+            watchproperties(false);
+        }
+        ofs += @intCast(nitems / 4);
+        if (rem == 0) break;
+    }
+    _ = X.XDeleteProperty(dpy, window, property);
+}
+
+fn selrequest(e: *c.XEvent) void {
+    const req = &e.xselectionrequest;
+    var ev: c.XEvent = std.mem.zeroes(c.XEvent);
+    ev.xselection.type = c.SelectionNotify;
+    ev.xselection.requestor = req.requestor;
+    ev.xselection.selection = req.selection;
+    ev.xselection.target = req.target;
+    ev.xselection.time = req.time;
+    ev.xselection.property = c.None;
+    if (req.property == c.None) req.property = req.target;
+
+    if (req.target == targets) {
+        const list = [_]c.Atom{ targets, utf8string, c.XA_STRING };
+        _ = X.XChangeProperty(dpy, req.requestor, req.property, c.XA_ATOM, 32, c.PropModeReplace, @ptrCast(&list), list.len);
+        ev.xselection.property = req.property;
+    } else if (req.target == utf8string or req.target == c.XA_STRING) {
+        const text = if (req.selection == c.XA_PRIMARY) primary_text else if (req.selection == clipboard) clipboard_text else null;
+        if (text) |t| {
+            _ = X.XChangeProperty(dpy, req.requestor, req.property, req.target, 8, c.PropModeReplace, t, @intCast(c.strlen(t)));
+            ev.xselection.property = req.property;
+        }
+    }
+    if (X.XSendEvent(dpy, req.requestor, 1, 0, &ev) == 0)
+        std.debug.print("Error sending SelectionNotify event\n", .{});
+}
+
+// The keyboard and the mouse.
+
+var xim: c.XIM = null;
+var xic: c.XIC = null;
+var ximtried = false;
+
+const vnull: ?*anyopaque = null;
+
+fn str(s: [*:0]const u8) [*c]const u8 {
+    return s;
+}
+
+// Input methods take a while to set up, so that waits for the first key.
+fn openim() void {
+    ximtried = true;
+    if (xim != null) return;
+    for ([_]?[*:0]const u8{ null, "@im=local", "@im=" }) |modifiers| {
+        if (modifiers) |m| _ = X.XSetLocaleModifiers(m);
+        xim = X.XOpenIM(dpy, null, null, null);
+        if (xim != null) break;
+    } else {
+        std.debug.print("flint: could not open an input method\n", .{});
+        return;
+    }
+    var destroy = c.XIMCallback{ .client_data = null, .callback = &imdestroyed };
+    _ = X.XSetIMValues(xim, str(c.XNDestroyCallback), &destroy, vnull);
+    xic = X.XCreateIC(
+        xim,
+        str(c.XNInputStyle),
+        @as(c_long, c.XIMPreeditNothing | c.XIMStatusNothing),
+        str(c.XNClientWindow),
+        window,
+        str(c.XNFocusWindow),
+        window,
+        vnull,
+    );
+    if (xic != null and isSet(be.MODE_FOCUSED)) X.XSetICFocus(xic);
+}
+
+fn iminstantiate(_: ?*c.Display, _: c.XPointer, _: c.XPointer) callconv(.c) void {
+    openim();
+    _ = X.XUnregisterIMInstantiateCallback(dpy, null, null, null, &iminstantiate, null);
+}
+
+fn imdestroyed(_: c.XIM, _: c.XPointer, _: c.XPointer) callconv(.c) void {
+    xim = null;
+    xic = null;
+    _ = X.XRegisterIMInstantiateCallback(dpy, null, null, null, &iminstantiate, null);
+}
+
+pub fn ximspot(x: i32, y: i32) void {
+    if (xic == null) return;
+    var spot = c.XPoint{
+        .x = @intCast(config.borderpx + x * win.cw),
+        .y = @intCast(config.borderpx + (y + 1) * win.ch),
+    };
+    const attr = X.XVaCreateNestedList(0, str(c.XNSpotLocation), &spot, vnull);
+    _ = X.XSetICValues(xic, str(c.XNPreeditAttributes), attr, vnull);
+    _ = X.XFree(attr);
+}
+
+fn keypress(ev: *c.XEvent) void {
+    const e = &ev.xkey;
+    var ksym: c.KeySym = c.NoSymbol;
+    var small: [64]u8 = undefined;
+    var buf: []u8 = &small;
+    defer if (buf.ptr != &small) c.free(buf.ptr);
+    var len: c_int = 0;
+    if (xic != null) {
+        var status: c.Status = 0;
+        len = X.Xutf8LookupString(xic, e, buf.ptr, @intCast(buf.len), &ksym, &status);
+        if (status == c.XBufferOverflow) {
+            buf = flint.xmalloc(u8, idx(len))[0..idx(len)];
+            len = X.Xutf8LookupString(xic, e, buf.ptr, @intCast(buf.len), &ksym, &status);
+        }
+        if (status == c.XLookupNone) len = 0;
+        if (status == c.XLookupChars or status == c.XLookupNone) ksym = c.NoSymbol;
+    } else {
+        len = X.XLookupString(e, buf.ptr, @intCast(buf.len), &ksym, null);
+    }
+    // Text committed by an input method has keycode 0, which has no symbol.
+    const group: c_int = @intCast((e.state >> 13) & 3);
+    const base = X.XkbKeycodeToKeysym(dpy, @intCast(e.keycode), group, 0);
+    be.handlekey(ksym, base, e.state, buf[0..idx(@max(len, 0))], win.mode);
+}
+
+fn button(e: *c.XEvent) void {
+    const b = &e.xbutton;
+    const at = be.Point{ .x = b.x, .y = b.y };
+    eventtime = b.time;
+    if (e.type == c.ButtonPress) be.buttonpress(b.button, b.state, at) else be.buttonrelease(b.button, b.state, at);
+    eventtime = c.CurrentTime;
+}
+
+fn motion(e: *c.XEvent) void {
+    const m = &e.xmotion;
+    be.mousemotion(m.state, .{ .x = m.x, .y = m.y }, (m.state & c.Button1Mask) != 0);
+}
+
+/// Without MODE_MOUSE the pointer shows that text can be selected.
+pub fn setpointer(text: bool) void {
+    if (window == 0) return;
+    _ = if (text) X.XDefineCursor(dpy, window, cursor) else X.XUndefineCursor(dpy, window);
+}
+
+pub fn setpointermotion(set: bool) void {
+    if (window == 0) return;
+    if (set) attrs.event_mask |= c.PointerMotionMask else attrs.event_mask &= ~@as(c_long, c.PointerMotionMask);
+    _ = X.XChangeWindowAttributes(dpy, window, c.CWEventMask, &attrs);
+}
+
+// The window.
+
+fn hints() void {
     var class = c.XClassHint{
         .res_name = @constCast(be.opt_name orelse "flint"),
         .res_class = @constCast(be.opt_class orelse "Flint"),
     };
     var wm = c.XWMHints{ .flags = c.InputHint, .input = 1 };
-
-    const sizeh = c.XAllocSizeHints();
-    if (sizeh == null) return;
-
-    sizeh.*.flags = c.PSize | c.PResizeInc | c.PBaseSize | c.PMinSize;
-    sizeh.*.height = win.h;
-    sizeh.*.width = win.w;
-    sizeh.*.height_inc = 1;
-    sizeh.*.width_inc = 1;
-    sizeh.*.base_height = 2 * config.borderpx;
-    sizeh.*.base_width = 2 * config.borderpx;
-    sizeh.*.min_height = win.ch + 2 * config.borderpx;
-    sizeh.*.min_width = win.cw + 2 * config.borderpx;
-    if (xw.isfixed) {
-        sizeh.*.flags |= c.PMaxSize;
-        sizeh.*.min_width = win.w;
-        sizeh.*.max_width = win.w;
-        sizeh.*.min_height = win.h;
-        sizeh.*.max_height = win.h;
+    const size = X.XAllocSizeHints();
+    if (size == null) return;
+    defer _ = X.XFree(size);
+    const h = &size.*;
+    h.flags = c.PSize | c.PResizeInc | c.PBaseSize | c.PMinSize;
+    h.height = win.h;
+    h.width = win.w;
+    h.height_inc = 1;
+    h.width_inc = 1;
+    h.base_height = 2 * config.borderpx;
+    h.base_width = 2 * config.borderpx;
+    h.min_height = win.ch + 2 * config.borderpx;
+    h.min_width = win.cw + 2 * config.borderpx;
+    if (be.opt_fixed) {
+        h.flags |= c.PMaxSize;
+        h.min_width = win.w;
+        h.max_width = win.w;
+        h.min_height = win.h;
+        h.max_height = win.h;
     }
-    if ((xw.gm & (c.XValue | c.YValue)) != 0) {
-        sizeh.*.flags |= c.USPosition | c.PWinGravity;
-        sizeh.*.x = xw.l;
-        sizeh.*.y = xw.t;
-        sizeh.*.win_gravity = xgeommasktogravity(xw.gm);
+    if ((be.geom_mask & (c.XValue | c.YValue)) != 0) {
+        h.flags |= c.USPosition | c.PWinGravity;
+        h.x = be.geom_x;
+        h.y = be.geom_y;
+        h.win_gravity = switch (be.geom_mask & (c.XNegative | c.YNegative)) {
+            0 => c.NorthWestGravity,
+            c.XNegative => c.NorthEastGravity,
+            c.YNegative => c.SouthWestGravity,
+            else => c.SouthEastGravity,
+        };
     }
-
-    c.XSetWMProperties(xw.dpy, xw.win, null, null, null, 0, sizeh, &wm, &class);
-    _ = c.XFree(sizeh);
+    X.XSetWMProperties(dpy, window, null, null, null, 0, size, &wm, &class);
 }
 
-fn xgeommasktogravity(mask: c_int) c_int {
-    return switch (mask & (c.XNegative | c.YNegative)) {
-        0 => c.NorthWestGravity,
-        c.XNegative => c.NorthEastGravity,
-        c.YNegative => c.SouthWestGravity,
-        else => c.SouthEastGravity,
-    };
-}
-
-fn xloadfont(f: *Font, pattern: ?*c.FcPattern) bool {
-    const configured = c.FcPatternDuplicate(pattern) orelse return true;
-
-    _ = c.FcConfigSubstitute(null, configured, c.FcMatchPattern);
-    c.XftDefaultSubstitute(xw.dpy, xw.scr, configured);
-
-    var result: c.FcResult = undefined;
-    const fmatch = c.FcFontMatch(null, configured, &result) orelse {
-        c.FcPatternDestroy(configured);
-        return true;
-    };
-
-    f.match = c.XftFontOpenPattern(xw.dpy, fmatch);
-    if (f.match == null) {
-        c.FcPatternDestroy(configured);
-        c.FcPatternDestroy(fmatch);
-        return true;
-    }
-
-    var wantattr: c_int = 0;
-    var haveattr: c_int = 0;
-    if (c.FcPatternGetInteger(pattern, "slant", 0, &wantattr) == c.FcResultMatch) {
-        if (c.FcPatternGetInteger(f.match.*.pattern, "slant", 0, &haveattr) != c.FcResultMatch or haveattr < wantattr) {
-            f.badslant = true;
-            std.debug.print("font slant does not match\n", .{});
-        }
-    }
-
-    if (c.FcPatternGetInteger(pattern, "weight", 0, &wantattr) == c.FcResultMatch) {
-        if (c.FcPatternGetInteger(f.match.*.pattern, "weight", 0, &haveattr) != c.FcResultMatch or haveattr != wantattr) {
-            f.badweight = true;
-            std.debug.print("font weight does not match\n", .{});
-        }
-    }
-
-    var extents: c.XGlyphInfo = undefined;
-    c.XftTextExtentsUtf8(xw.dpy, f.match, config.ascii_printable.ptr, config.ascii_printable.len, &extents);
-
-    f.set = null;
-    f.pattern = configured;
-
-    f.ascent = f.match.*.ascent;
-    f.descent = f.match.*.descent;
-    f.lbearing = 0;
-    f.rbearing = @intCast(f.match.*.max_advance_width);
-
-    f.height = f.ascent + f.descent;
-    f.width = flint.divceil(extents.xOff, @intCast(config.ascii_printable.len));
-
-    return false;
-}
-
-fn parsefontpattern(fontstr: [*:0]const u8) ?*c.FcPattern {
-    if (fontstr[0] == '-')
-        return c.XftXlfdParse(fontstr, c.False, c.False);
-    return c.FcNameParse(fontstr);
-}
-
-fn xloadfonts(fontstr: [*:0]const u8, fontsize: f64) void {
-    var fontval: f64 = 0;
-
-    const pattern = parsefontpattern(fontstr) orelse die("can't open font {s}\n", .{std.mem.span(fontstr)});
-
-    if (fontsize > 1) {
-        _ = c.FcPatternDel(pattern, c.FC_PIXEL_SIZE);
-        _ = c.FcPatternDel(pattern, c.FC_SIZE);
-        _ = c.FcPatternAddDouble(pattern, c.FC_PIXEL_SIZE, fontsize);
-        usedfontsize = fontsize;
-    } else {
-        if (c.FcPatternGetDouble(pattern, c.FC_PIXEL_SIZE, 0, &fontval) == c.FcResultMatch) {
-            usedfontsize = fontval;
-        } else if (c.FcPatternGetDouble(pattern, c.FC_SIZE, 0, &fontval) == c.FcResultMatch) {
-            usedfontsize = -1;
-        } else {
-            _ = c.FcPatternAddDouble(pattern, c.FC_PIXEL_SIZE, 12);
-            usedfontsize = 12;
-        }
-        defaultfontsize = usedfontsize;
-    }
-
-    if (xloadfont(&dc.font, pattern))
-        die("can't open font {s}\n", .{std.mem.span(fontstr)});
-
-    if (usedfontsize < 0) {
-        _ = c.FcPatternGetDouble(dc.font.match.*.pattern, c.FC_PIXEL_SIZE, 0, &fontval);
-        usedfontsize = fontval;
-        if (fontsize == 0) defaultfontsize = fontval;
-    }
-
-    const fw: f32 = @floatFromInt(dc.font.width);
-    const fh: f32 = @floatFromInt(dc.font.height);
-    win.cw = @intFromFloat(@ceil(fw * config.cwscale));
-    win.ch = @intFromFloat(@ceil(fh * config.chscale));
-    win.cyo = @intFromFloat(@ceil(fh * (config.chscale - 1) / 2));
-
-    _ = c.FcPatternDel(pattern, c.FC_SLANT);
-    _ = c.FcPatternAddInteger(pattern, c.FC_SLANT, c.FC_SLANT_ITALIC);
-    if (xloadfont(&dc.ifont, pattern))
-        die("can't open font {s}\n", .{std.mem.span(fontstr)});
-
-    _ = c.FcPatternDel(pattern, c.FC_WEIGHT);
-    _ = c.FcPatternAddInteger(pattern, c.FC_WEIGHT, c.FC_WEIGHT_BOLD);
-    if (xloadfont(&dc.ibfont, pattern))
-        die("can't open font {s}\n", .{std.mem.span(fontstr)});
-
-    _ = c.FcPatternDel(pattern, c.FC_SLANT);
-    _ = c.FcPatternAddInteger(pattern, c.FC_SLANT, c.FC_SLANT_ROMAN);
-    if (xloadfont(&dc.bfont, pattern))
-        die("can't open font {s}\n", .{std.mem.span(fontstr)});
-
-    c.FcPatternDestroy(pattern);
-}
-
-fn xloadsparefont(pattern: ?*c.FcPattern, flags: i32) bool {
-    var result: c.FcResult = undefined;
-    const fmatch = c.FcFontMatch(null, pattern, &result) orelse return true;
-
-    const cache = frc.?;
-    cache[frclen].font = c.XftFontOpenPattern(xw.dpy, fmatch);
-    if (cache[frclen].font == null) {
-        c.FcPatternDestroy(fmatch);
-        return true;
-    }
-
-    cache[frclen].flags = flags;
-    cache[frclen].unicodep = 0;
-    frclen += 1;
-
-    return false;
-}
-
-fn xloadsparefonts() void {
-    var fontval: f64 = 0;
-
-    if (frclen != 0) die("can't embed spare fonts. cache isn't empty", .{});
-
-    const fc = config.font2.len;
-    if (fc == 0) return;
-
-    if (frccap < 4 * fc) {
-        frccap = 4 * fc;
-        frc = flint.xrealloc(Fontcache, frc, frccap);
-    }
-
-    for (config.font2) |fp| {
-        const pattern = parsefontpattern(fp) orelse die("can't open spare font {s}\n", .{std.mem.span(fp)});
-
-        if (defaultfontsize > 0) {
-            const sizeshift = usedfontsize - defaultfontsize;
-            if (sizeshift != 0 and c.FcPatternGetDouble(pattern, c.FC_PIXEL_SIZE, 0, &fontval) == c.FcResultMatch) {
-                fontval += sizeshift;
-                _ = c.FcPatternDel(pattern, c.FC_PIXEL_SIZE);
-                _ = c.FcPatternDel(pattern, c.FC_SIZE);
-                _ = c.FcPatternAddDouble(pattern, c.FC_PIXEL_SIZE, fontval);
-            }
-        }
-
-        _ = c.FcPatternAddBool(pattern, c.FC_SCALABLE, 1);
-
-        _ = c.FcConfigSubstitute(null, pattern, c.FcMatchPattern);
-        c.XftDefaultSubstitute(xw.dpy, xw.scr, pattern);
-
-        if (xloadsparefont(pattern, FRC_NORMAL))
-            die("can't open spare font {s}\n", .{std.mem.span(fp)});
-
-        _ = c.FcPatternDel(pattern, c.FC_SLANT);
-        _ = c.FcPatternAddInteger(pattern, c.FC_SLANT, c.FC_SLANT_ITALIC);
-        if (xloadsparefont(pattern, FRC_ITALIC))
-            die("can't open spare font {s}\n", .{std.mem.span(fp)});
-
-        _ = c.FcPatternDel(pattern, c.FC_WEIGHT);
-        _ = c.FcPatternAddInteger(pattern, c.FC_WEIGHT, c.FC_WEIGHT_BOLD);
-        if (xloadsparefont(pattern, FRC_ITALICBOLD))
-            die("can't open spare font {s}\n", .{std.mem.span(fp)});
-
-        _ = c.FcPatternDel(pattern, c.FC_SLANT);
-        _ = c.FcPatternAddInteger(pattern, c.FC_SLANT, c.FC_SLANT_ROMAN);
-        if (xloadsparefont(pattern, FRC_BOLD))
-            die("can't open spare font {s}\n", .{std.mem.span(fp)});
-
-        c.FcPatternDestroy(pattern);
-    }
-}
-
-fn xunloadfont(f: *Font) void {
-    c.XftFontClose(xw.dpy, f.match);
-    c.FcPatternDestroy(f.pattern);
-    if (f.set != null) c.FcFontSetDestroy(f.set);
-}
-
-fn xunloadfonts() void {
-    hb.unload();
-
-    while (frclen > 0) {
-        frclen -= 1;
-        c.XftFontClose(xw.dpy, frc.?[frclen].font);
-    }
-
-    xunloadfont(&dc.font);
-    xunloadfont(&dc.bfont);
-    xunloadfont(&dc.ifont);
-    xunloadfont(&dc.ibfont);
-}
-
-const vnull: ?*anyopaque = null;
-
-fn xstr(s: [*:0]const u8) [*c]const u8 {
-    return s;
-}
-
-fn ximopen(_: ?*c.Display) void {
-    var destroy = c.XIMCallback{ .client_data = null, .callback = &ximdestroy };
-
-    xw.xim = c.XOpenIM(xw.dpy, null, null, null);
-    if (xw.xim == null) {
-        _ = c.XSetLocaleModifiers("@im=local");
-        xw.xim = c.XOpenIM(xw.dpy, null, null, null);
-        if (xw.xim == null) {
-            _ = c.XSetLocaleModifiers("@im=");
-            xw.xim = c.XOpenIM(xw.dpy, null, null, null);
-            if (xw.xim == null)
-                die("XOpenIM failed. Could not open input device.\n", .{});
-        }
-    }
-    if (c.XSetIMValues(xw.xim, xstr(c.XNDestroyCallback), &destroy, vnull) != null)
-        die("XSetIMValues failed. Could not set input method value.\n", .{});
-    xw.xic = c.XCreateIC(
-        xw.xim,
-        xstr(c.XNInputStyle),
-        @as(c_long, c.XIMPreeditNothing | c.XIMStatusNothing),
-        xstr(c.XNClientWindow),
-        xw.win,
-        xstr(c.XNFocusWindow),
-        xw.win,
-        vnull,
-    );
-    if (xw.xic == null)
-        die("XCreateIC failed. Could not obtain input method.\n", .{});
-}
-
-fn ximinstantiate(dpy: ?*c.Display, _: c.XPointer, _: c.XPointer) callconv(.c) void {
-    ximopen(dpy);
-    _ = c.XUnregisterIMInstantiateCallback(xw.dpy, null, null, null, &ximinstantiate, null);
-}
-
-fn ximdestroy(_: c.XIM, _: c.XPointer, _: c.XPointer) callconv(.c) void {
-    xw.xim = null;
-    _ = c.XRegisterIMInstantiateCallback(xw.dpy, null, null, null, &ximinstantiate, null);
-}
-
-fn setIcon() void {
-    var path_buf: [4096]u8 = undefined;
-    const path = flint.fmtZ(&path_buf, "{s}", .{build_options.icon});
-    const file = c.fopen(path.ptr, "r") orelse return;
-    const icon_rgba = c.gdImageCreateFromPng(file);
-    _ = c.fclose(file);
-    if (icon_rgba == null) return;
-    defer c.gdImageDestroy(icon_rgba);
-
-    const im = icon_rgba.*;
-    const width: usize = @intCast(im.sx);
-    const height: usize = @intCast(im.sy);
-    const icon_n = width * height + 2;
-    const icon_argb: [*]c_ulong = @ptrCast(@alignCast(c.calloc(icon_n, @sizeOf(c_ulong)) orelse return));
-    defer c.free(icon_argb);
-
-    icon_argb[0] = width;
-    icon_argb[1] = height;
-    var i: usize = 2;
-    for (0..height) |py| {
-        for (0..width) |px| {
-            const p = c.gdImageGetPixel(icon_rgba, @intCast(px), @intCast(py));
-            var r: c_int = undefined;
-            var g: c_int = undefined;
-            var b: c_int = undefined;
-            var a: c_int = undefined;
-            if (im.trueColor != 0) {
-                r = (p & 0xFF0000) >> 16;
-                g = (p & 0x00FF00) >> 8;
-                b = p & 0x0000FF;
-                a = (p & 0x7F000000) >> 24;
-            } else {
-                r = im.red[idx(p)];
-                g = im.green[idx(p)];
-                b = im.blue[idx(p)];
-                a = im.alpha[idx(p)];
-            }
-            const alpha = 127 - a;
-            const a8: c_ulong = if (alpha == 127) 255 else @intCast(alpha * 2);
-            icon_argb[i] = a8 << 24 | @as(c_ulong, @intCast(r)) << 16 | @as(c_ulong, @intCast(g)) << 8 | @as(c_ulong, @intCast(b));
-            i += 1;
-        }
-    }
-    xw.netwmicon = internAtom("_NET_WM_ICON");
-    _ = c.XChangeProperty(xw.dpy, xw.win, xw.netwmicon, c.XA_CARDINAL, 32, c.PropModeReplace, @ptrCast(icon_argb), @intCast(icon_n));
-}
-
-fn xinit(cols: c_uint, rows: c_uint) void {
-    var gcvalues: c.XGCValues = std.mem.zeroes(c.XGCValues);
-    var parent: c.Window = 0;
-    var thispid: c_long = c.getpid();
-    var attr: c.XWindowAttributes = undefined;
-    var vis: c.XVisualInfo = undefined;
-
-    xw.scr = c.XDefaultScreen(xw.dpy);
-
-    if (be.opt_embed) |e| parent = @bitCast(c.strtol(e, null, 0));
-    if (parent == 0) {
-        parent = c.XRootWindow(xw.dpy, xw.scr);
-        xw.depth = 32;
-    } else {
-        _ = c.XGetWindowAttributes(xw.dpy, parent, &attr);
-        xw.depth = attr.depth;
-    }
-
-    _ = c.XMatchVisualInfo(xw.dpy, xw.scr, xw.depth, c.TrueColor, &vis);
-    xw.vis = vis.visual;
-
-    if (c.FcInit() == 0) die("could not init fontconfig.\n", .{});
-
-    usedfont = be.opt_font orelse config.font;
-    xloadfonts(usedfont, 0);
-
-    xloadsparefonts();
-
-    xw.cmap = c.XCreateColormap(xw.dpy, parent, xw.vis, c.None);
-    xloadcols();
-
-    win.w = 2 * win.hborderpx + @as(i32, @intCast(cols)) * win.cw;
-    win.h = 2 * win.vborderpx + @as(i32, @intCast(rows)) * win.ch;
-    if ((xw.gm & c.XNegative) != 0)
-        xw.l += c.XDisplayWidth(xw.dpy, xw.scr) - win.w - 2;
-    if ((xw.gm & c.YNegative) != 0)
-        xw.t += c.XDisplayHeight(xw.dpy, xw.scr) - win.h - 2;
-
-    xw.attrs.background_pixel = dc.col[config.defaultbg].pixel;
-    xw.attrs.border_pixel = dc.col[config.defaultbg].pixel;
-    xw.attrs.bit_gravity = c.NorthWestGravity;
-    xw.attrs.event_mask = c.FocusChangeMask | c.KeyPressMask | c.KeyReleaseMask |
-        c.ExposureMask | c.VisibilityChangeMask | c.StructureNotifyMask |
-        c.ButtonMotionMask | c.ButtonPressMask | c.ButtonReleaseMask;
-    xw.attrs.colormap = xw.cmap;
-
-    xw.win = c.XCreateWindow(xw.dpy, parent, xw.l, xw.t, @intCast(win.w), @intCast(win.h), 0, xw.depth, c.InputOutput, xw.vis, c.CWBackPixel | c.CWBorderPixel | c.CWBitGravity | c.CWEventMask | c.CWColormap, &xw.attrs);
-
-    gcvalues.graphics_exposures = c.False;
-    xw.buf = c.XCreatePixmap(xw.dpy, xw.win, @intCast(win.w), @intCast(win.h), @intCast(xw.depth));
-    dc.gc = c.XCreateGC(xw.dpy, xw.buf, c.GCGraphicsExposures, &gcvalues);
-    _ = c.XSetForeground(xw.dpy, dc.gc, dc.col[config.defaultbg].pixel);
-    _ = c.XFillRectangle(xw.dpy, xw.buf, dc.gc, 0, 0, @intCast(win.w), @intCast(win.h));
-    damage.setfull();
-
-    xw.specbuf = flint.xmalloc(c.XftGlyphFontSpec, cols);
-
-    xw.draw = c.XftDrawCreate(xw.dpy, xw.buf, xw.vis, xw.cmap);
-
-    ximopen(xw.dpy);
-
-    cursor = c.XCreateFontCursor(xw.dpy, config.mouseshape);
-    _ = c.XDefineCursor(xw.dpy, xw.win, cursor);
-
-    if (c.XParseColor(xw.dpy, xw.cmap, config.colorname[config.mousefg], &xmousefg) == 0) {
-        xmousefg.red = 0xffff;
-        xmousefg.green = 0xffff;
-        xmousefg.blue = 0xffff;
-    }
-
-    if (c.XParseColor(xw.dpy, xw.cmap, config.colorname[config.mousebg], &xmousebg) == 0) {
-        xmousebg.red = 0x0000;
-        xmousebg.green = 0x0000;
-        xmousebg.blue = 0x0000;
-    }
-
-    _ = c.XRecolorCursor(xw.dpy, cursor, &xmousefg, &xmousebg);
-
-    xw.xembed = internAtom("_XEMBED");
-    xw.wmdeletewin = internAtom("WM_DELETE_WINDOW");
-    xw.netwmname = internAtom("_NET_WM_NAME");
-    xw.netwmiconname = internAtom("_NET_WM_ICON_NAME");
-    _ = c.XSetWMProtocols(xw.dpy, xw.win, &xw.wmdeletewin, 1);
-
-    setIcon();
-
-    xw.netwmpid = internAtom("_NET_WM_PID");
-    _ = c.XChangeProperty(xw.dpy, xw.win, xw.netwmpid, c.XA_CARDINAL, 32, c.PropModeReplace, @ptrCast(&thispid), 1);
-
-    win.mode = MODE_NUMLOCK;
-    flint.resettitle();
-    _ = c.XMapWindow(xw.dpy, xw.win);
-    xhints();
-    _ = c.XSync(xw.dpy, c.False);
-
-    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &xsel.tclick1);
-    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &xsel.tclick2);
-    xsel.primary = null;
-    xsel.clipboard = null;
-    xsel.xtarget = internAtom("UTF8_STRING");
-    if (xsel.xtarget == c.None) xsel.xtarget = c.XA_STRING;
-}
-
-// Whether Xft can actually draw glyph gi of f. Fonts whose glyphs are SVG
-// documents (like EmojiOne Color) report the character but draw nothing.
-fn drawable(f: [*c]c.XftFont, gi: c.FT_UInt) bool {
-    var ext: c.XGlyphInfo = undefined;
-    var g = gi;
-    c.XftGlyphExtents(xw.dpy, f, &g, 1, &ext);
-    return ext.width > 0 and ext.height > 0;
-}
-
-fn addfrc(f: [*c]c.XftFont, flags: i32, rune: Rune) usize {
-    if (frclen >= frccap) {
-        frccap += 16;
-        frc = flint.xrealloc(Fontcache, frc, frccap);
-    }
-    frc.?[frclen] = .{ .font = f, .flags = flags, .unicodep = rune };
-    frclen += 1;
-    return frclen - 1;
-}
-
-// Finds a font for rune that none of the cached ones has, adds it to the
-// cache and returns its index there.
-fn xfallback(font: *Font, flags: i32, color: bool, rune: Rune, fcres: *c.FcResult) usize {
-    const fcpattern = c.FcPatternDuplicate(font.pattern);
-    defer c.FcPatternDestroy(fcpattern);
-    const fccharset = c.FcCharSetCreate();
-    defer c.FcCharSetDestroy(fccharset);
-
-    _ = c.FcCharSetAddChar(fccharset, rune);
-    _ = c.FcPatternAddCharSet(fcpattern, c.FC_CHARSET, fccharset);
-    _ = c.FcPatternAddBool(fcpattern, c.FC_SCALABLE, 1);
-    if (color) _ = c.FcPatternAddBool(fcpattern, c.FC_COLOR, 1);
-    _ = c.FcConfigSubstitute(null, fcpattern, c.FcMatchPattern);
-    c.FcDefaultSubstitute(fcpattern);
-
-    // Best candidates first; take the first one that has the character and
-    // can draw it.
-    var size: f64 = 0;
-    _ = c.FcPatternGetDouble(font.match.*.pattern, c.FC_PIXEL_SIZE, 0, &size);
-    if (c.FcFontSort(null, fcpattern, 0, null, fcres)) |set| {
-        defer c.FcFontSetDestroy(set);
-        var tries: usize = 0;
-        for (set.*.fonts[0..@intCast(set.*.nfont)]) |cand| {
-            if (tries == 8) break;
-            var cs: ?*c.FcCharSet = null;
-            if (c.FcPatternGetCharSet(cand, c.FC_CHARSET, 0, &cs) != c.FcResultMatch or
-                c.FcCharSetHasChar(cs, rune) == 0) continue;
-            // Xft draws bitmap colour glyphs (Noto Color Emoji) but not
-            // vector ones: SVG fonts draw nothing and COLR fonts make the X
-            // server reject the glyph upload (BadLength), killing flint.
-            var colorfont: c.FcBool = 0;
-            var outline: c.FcBool = 1;
-            _ = c.FcPatternGetBool(cand, c.FC_COLOR, 0, &colorfont);
-            _ = c.FcPatternGetBool(cand, c.FC_OUTLINE, 0, &outline);
-            if (colorfont != 0 and outline != 0) continue;
-            tries += 1;
-
-            const fp = c.FcFontRenderPrepare(null, fcpattern, cand) orelse continue;
-            // Bitmap colour fonts (Noto Color Emoji) otherwise open at their
-            // native 109px: glyphs that large fail X requests with BadLength.
-            if (size > 0) {
-                _ = c.FcPatternDel(fp, c.FC_PIXEL_SIZE);
-                _ = c.FcPatternAddDouble(fp, c.FC_PIXEL_SIZE, size);
-            }
-            const xf = c.XftFontOpenPattern(xw.dpy, fp);
-            if (xf == null) {
-                c.FcPatternDestroy(fp);
-                continue;
-            }
-            const gi = c.XftCharIndex(xw.dpy, xf, rune);
-            if (gi != 0 and drawable(xf, gi)) return addfrc(xf, flags, rune);
-            c.XftFontClose(xw.dpy, xf);
-        }
-    }
-
-    // Nothing can draw it: cache the plain best match, so that the miss is
-    // remembered (its unicodep) and tofu is drawn.
-    if (font.set == null) font.set = c.FcFontSort(null, font.pattern, 1, null, fcres);
-    var fcsets = [_][*c]c.FcFontSet{font.set};
-    const fontpattern = c.FcFontSetMatch(null, &fcsets, 1, fcpattern, fcres);
-    const xf = c.XftFontOpenPattern(xw.dpy, fontpattern);
-    if (xf == null)
-        die("XftFontOpenPattern failed seeking fallback font: {s}\n", .{flint.strerr()});
-    return addfrc(xf, flags, rune);
-}
-
-fn xmakeglyphfontspecs(specs: [*]c.XftGlyphFontSpec, glyphs: [*]Glyph, len: i32, x: i32, y: i32) i32 {
-    extralen = 0;
-    extraowner = @intFromPtr(specs);
-    const winx: f32 = @floatFromInt(config.borderpx + x * win.cw);
-    const winy: f32 = @floatFromInt(config.borderpx + y * win.ch + flint.scrolloffset());
-    var prevmode: u16 = std.math.maxInt(u16);
-    var font: *Font = &dc.font;
-    var frcflags: i32 = FRC_NORMAL;
-    var runewidth: f32 = @floatFromInt(win.cw);
-    var fcres: c.FcResult = undefined;
-    var numspecs: usize = 0;
-
-    var xp = winx;
-    var yp = winy + @as(f32, @floatFromInt(font.ascent + win.cyo));
-    for (0..idx(len)) |i| {
-        const rune = glyphs[i].u;
-        const mode = glyphs[i].mode;
-
-        if ((mode & flint.ATTR_WDUMMY) != 0) continue;
-
-        if (prevmode != mode) {
-            prevmode = mode;
-            font = &dc.font;
-            frcflags = FRC_NORMAL;
-            runewidth = @as(f32, @floatFromInt(win.cw)) * (if ((mode & flint.ATTR_WIDE) != 0) @as(f32, 2.0) else 1.0);
-            if ((mode & flint.ATTR_ITALIC) != 0 and (mode & flint.ATTR_BOLD) != 0) {
-                font = &dc.ibfont;
-                frcflags = FRC_ITALICBOLD;
-            } else if ((mode & flint.ATTR_ITALIC) != 0) {
-                font = &dc.ifont;
-                frcflags = FRC_ITALIC;
-            } else if ((mode & flint.ATTR_BOLD) != 0) {
-                font = &dc.bfont;
-                frcflags = FRC_BOLD;
-            }
-            yp = winy + @as(f32, @floatFromInt(font.ascent + win.cyo));
-        }
-
-        // Emoji need a colour font, which the text fonts are not asked for.
-        const color = flint.wantscolor(glyphs[i]);
-        const flags: i32 = frcflags | @as(i32, if (color) FRC_COLOR else 0);
-
-        var glyphidx: c.FT_UInt = 0;
-        if ((mode & flint.ATTR_BOXDRAW) != 0) {
-            glyphidx = boxdraw.boxdrawindex(&glyphs[i]);
-        } else if (!color) {
-            glyphidx = c.XftCharIndex(xw.dpy, font.match, rune);
-        }
-        if (glyphidx != 0) {
-            specs[numspecs] = .{ .font = font.match, .glyph = glyphidx, .x = @intFromFloat(xp), .y = @intFromFloat(yp) };
-            xp += runewidth;
-            numspecs += 1;
-            continue;
-        }
-
-        var f: usize = 0;
-        while (f < frclen) : (f += 1) {
-            const fe = &frc.?[f];
-            glyphidx = c.XftCharIndex(xw.dpy, fe.font, rune);
-            if (glyphidx != 0 and fe.flags == flags) break;
-            if (glyphidx == 0 and fe.flags == flags and fe.unicodep == rune) break;
-        }
-
-        if (f >= frclen) {
-            f = xfallback(font, flags, color, rune, &fcres);
-            glyphidx = c.XftCharIndex(xw.dpy, frc.?[f].font, rune);
-        }
-
-        specs[numspecs] = .{ .font = frc.?[f].font, .glyph = glyphidx, .x = @intFromFloat(xp), .y = @intFromFloat(yp) };
-        xp += runewidth;
-        numspecs += 1;
-    }
-
-    hb.transform(specs, glyphs, idx(len), x, y);
-
-    return @intCast(numspecs);
-}
-
-fn xdrawglyphfontspecs(specs: [*]const c.XftGlyphFontSpec, base_in: Glyph, len: i32, x: i32, y: i32, dmode: i32) void {
-    var base = base_in;
-    const charlen = len * (if ((base.mode & flint.ATTR_WIDE) != 0) @as(i32, 2) else 1);
-    const winx = config.borderpx + x * win.cw;
-    const winy = config.borderpx + y * win.ch + flint.scrolloffset();
-    const width = charlen * win.cw;
-    var revfg: c.XftColor = undefined;
-    var revbg: c.XftColor = undefined;
-    var truefg: c.XftColor = undefined;
-    var truebg: c.XftColor = undefined;
-    var colfg: c.XRenderColor = undefined;
-    var colbg: c.XRenderColor = undefined;
-    var fg: *c.XftColor = undefined;
-    var bg: *c.XftColor = undefined;
-
-    if ((base.mode & flint.ATTR_ITALIC) != 0 and (base.mode & flint.ATTR_BOLD) != 0) {
-        if (dc.ibfont.badslant or dc.ibfont.badweight)
-            base.fg = config.defaultattr;
-    } else if (((base.mode & flint.ATTR_ITALIC) != 0 and dc.ifont.badslant) or
-        ((base.mode & flint.ATTR_BOLD) != 0 and dc.bfont.badweight))
-    {
-        base.fg = config.defaultattr;
-    }
-
-    if (flint.isTruecol(base.fg)) {
-        colfg.alpha = 0xffff;
-        colfg.red = truered(base.fg);
-        colfg.green = truegreen(base.fg);
-        colfg.blue = trueblue(base.fg);
-        _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &colfg, &truefg);
-        fg = &truefg;
-    } else {
-        fg = &dc.col[base.fg];
-    }
-
-    if (flint.isTruecol(base.bg)) {
-        colbg.alpha = 0xffff;
-        colbg.green = truegreen(base.bg);
-        colbg.red = truered(base.bg);
-        colbg.blue = trueblue(base.bg);
-        _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &colbg, &truebg);
-        bg = &truebg;
-    } else {
-        bg = &dc.col[base.bg];
-    }
-
-    if (isSet(MODE_REVERSE)) {
-        if (fg == &dc.col[config.defaultfg]) {
-            fg = &dc.col[config.defaultbg];
-        } else {
-            colfg.red = ~fg.color.red;
-            colfg.green = ~fg.color.green;
-            colfg.blue = ~fg.color.blue;
-            colfg.alpha = fg.color.alpha;
-            _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &colfg, &revfg);
-            fg = &revfg;
-        }
-
-        if (bg == &dc.col[config.defaultbg]) {
-            bg = &dc.col[config.defaultfg];
-        } else {
-            colbg.red = ~bg.color.red;
-            colbg.green = ~bg.color.green;
-            colbg.blue = ~bg.color.blue;
-            colbg.alpha = bg.color.alpha;
-            _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &colbg, &revbg);
-            bg = &revbg;
-        }
-    }
-
-    if ((base.mode & flint.ATTR_BOLD_FAINT) == flint.ATTR_FAINT) {
-        colfg.red = fg.color.red / 2;
-        colfg.green = fg.color.green / 2;
-        colfg.blue = fg.color.blue / 2;
-        colfg.alpha = fg.color.alpha;
-        _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &colfg, &revfg);
-        fg = &revfg;
-    }
-
-    if ((base.mode & flint.ATTR_REVERSE) != 0) {
-        const temp = fg;
-        fg = bg;
-        bg = temp;
-    }
-
-    if ((base.mode & flint.ATTR_BLINK) != 0 and (win.mode & MODE_BLINK) != 0)
-        fg = bg;
-
-    if ((base.mode & flint.ATTR_INVISIBLE) != 0)
-        fg = bg;
-
-    const bpx = config.borderpx;
-    if ((dmode & flint.DRAW_BG) != 0) {
-        if (x == 0) {
-            xclear(0, if (y == 0) 0 else winy, bpx, winy + win.ch +
-                (if (winy + win.ch >= bpx + win.th) win.h else 0));
-        }
-        if (winx + width >= bpx + win.tw) {
-            xclear(winx + width, if (y == 0) 0 else winy, win.w, if (winy + win.ch >= bpx + win.th) win.h else (winy + win.ch));
-        }
-        if (y == 0)
-            xclear(winx, 0, winx + width, bpx);
-        if (winy + win.ch >= bpx + win.th)
-            xclear(winx, winy + win.ch, winx + width, win.h);
-
-        drawrect(bg, winx, winy, width, win.ch);
-    }
-
-    if ((dmode & flint.DRAW_FG) != 0) {
-        if ((base.mode & flint.ATTR_BOXDRAW) != 0) {
-            boxdraw.drawboxes(BoxPainter{ .fg = fg, .bg = bg }, winx, winy, @divTrunc(width, len), win.ch, specs, len);
-        } else {
-            damage.add(winy, winy + win.ch);
-            c.XftDrawGlyphFontSpec(xw.draw, fg, specs, len);
-            drawextras(specs, len, fg);
-        }
-
-        if ((base.mode & flint.ATTR_UNDERLINE) != 0)
-            drawrect(fg, winx, winy + win.cyo + dc.font.ascent + 1, width, 1);
-
-        if ((base.mode & flint.ATTR_STRUCK) != 0)
-            drawrect(fg, winx, winy + win.cyo + @divTrunc(2 * dc.font.ascent, 3), width, 1);
-    }
-}
-
-const BoxPainter = struct {
-    fg: *c.XftColor,
-    bg: *c.XftColor,
-
-    pub fn rect(p: BoxPainter, x: i32, y: i32, w: i32, h: i32) void {
-        drawrect(p.fg, x, y, w, h);
-    }
-
-    pub fn shade(p: BoxPainter, x: i32, y: i32, w: i32, h: i32, d: i32) void {
-        var xfc: c.XftColor = undefined;
-        var xrc: c.XRenderColor = .{ .alpha = 0xffff };
-        xrc.red = @intCast(@divTrunc(@as(i32, p.fg.color.red) * d + @as(i32, p.bg.color.red) * (4 - d) + 2, 4));
-        xrc.green = @intCast(@divTrunc(@as(i32, p.fg.color.green) * d + @as(i32, p.bg.color.green) * (4 - d) + 2, 4));
-        xrc.blue = @intCast(@divTrunc(@as(i32, p.fg.color.blue) * d + @as(i32, p.bg.color.blue) * (4 - d) + 2, 4));
-        _ = c.XftColorAllocValue(xw.dpy, xw.vis, xw.cmap, &xrc, &xfc);
-        drawrect(&xfc, x, y, w, h);
-        c.XftColorFree(xw.dpy, xw.vis, xw.cmap, &xfc);
-    }
-};
-
-fn xdrawglyph(g_in: Glyph, x: i32, y: i32) void {
-    var g = g_in;
-    var spec: c.XftGlyphFontSpec = undefined;
-    const numspecs = xmakeglyphfontspecs(@ptrCast(&spec), @ptrCast(&g), 1, x, y);
-    xdrawglyphfontspecs(@ptrCast(&spec), g, numspecs, x, y, flint.DRAW_BG | flint.DRAW_FG);
-}
-
-pub fn xdrawcursor(cx: i32, cy: i32, g_in: Glyph, ox: i32, oy: i32, og_in: Glyph, line: Line, len: i32) void {
-    var g = g_in;
-    var og = og_in;
-    var drawcol: c.XftColor = undefined;
-
-    if (flint.selected(ox, oy)) og.mode ^= flint.ATTR_REVERSE;
-
-    xdrawline(line, 0, oy, len);
-
-    if (isSet(MODE_HIDE) or !isSet(MODE_FOCUSED)) return;
-
-    g.mode &= flint.ATTR_BOLD | flint.ATTR_ITALIC | flint.ATTR_UNDERLINE | flint.ATTR_STRUCK | flint.ATTR_WIDE | flint.ATTR_BOXDRAW;
-
-    if (isSet(MODE_REVERSE)) {
-        g.mode |= flint.ATTR_REVERSE;
-        g.bg = config.defaultfg;
-        if (flint.selected(cx, cy)) {
-            drawcol = dc.col[config.defaultcs];
-            g.fg = config.defaultrcs;
-        } else {
-            drawcol = dc.col[config.defaultrcs];
-            g.fg = config.defaultcs;
-        }
-    } else {
-        if (flint.selected(cx, cy)) {
-            g.fg = config.defaultfg;
-            g.bg = config.defaultrcs;
-        } else {
-            g.fg = config.defaultbg;
-            g.bg = config.defaultcs;
-        }
-        drawcol = dc.col[g.bg];
-    }
-
-    const bpx = config.borderpx;
-    if (isSet(MODE_FOCUSED)) {
-        const blink = isSet(MODE_BLINK);
-        switch (win.cursor) {
-            0, 1, 2 => {
-                if (win.cursor == 2 or !blink) xdrawglyph(g, cx, cy);
-            },
-            3, 4 => {
-                if (win.cursor == 4 or !blink)
-                    drawrect(&drawcol, bpx + cx * win.cw, bpx + (cy + 1) * win.ch - @as(i32, @intCast(config.cursorthickness)), win.cw, @intCast(config.cursorthickness));
-            },
-            5, 6 => {
-                if (win.cursor == 6 or !blink)
-                    drawrect(&drawcol, bpx + cx * win.cw, bpx + cy * win.ch, @intCast(config.cursorthickness), win.ch);
-            },
-            else => {},
-        }
-    } else {
-        drawrect(&drawcol, bpx + cx * win.cw, bpx + cy * win.ch, win.cw - 1, 1);
-        drawrect(&drawcol, bpx + cx * win.cw, bpx + cy * win.ch, 1, win.ch - 1);
-        drawrect(&drawcol, bpx + (cx + 1) * win.cw - 1, bpx + cy * win.ch, 1, win.ch - 1);
-        drawrect(&drawcol, bpx + cx * win.cw, bpx + (cy + 1) * win.ch - 1, win.cw, 1);
-    }
-}
-
-fn xsetenv() void {
-    var buf: [@sizeOf(c_long) * 8 + 1]u8 = undefined;
-    const s = flint.fmtZ(&buf, "{d}", .{xw.win});
-    _ = c.setenv("WINDOWID", s.ptr, 1);
-}
-
-pub fn xseticontitle(p: ?[*:0]const u8) void {
+fn settext(title: [*:0]const u8, old: c.Atom, new: c.Atom) void {
     var prop: c.XTextProperty = undefined;
-    var list: [*c]u8 = @constCast(p orelse be.opt_title.?);
-
-    if (c.Xutf8TextListToTextProperty(xw.dpy, &list, 1, c.XUTF8StringStyle, &prop) != c.Success)
-        return;
-    c.XSetWMIconName(xw.dpy, xw.win, &prop);
-    c.XSetTextProperty(xw.dpy, xw.win, &prop, xw.netwmiconname);
-    _ = c.XFree(prop.value);
+    var list: [*c]u8 = @constCast(title);
+    if (X.Xutf8TextListToTextProperty(dpy, &list, 1, c.XUTF8StringStyle, &prop) != c.Success) return;
+    X.XSetTextProperty(dpy, window, &prop, old);
+    X.XSetTextProperty(dpy, window, &prop, new);
+    _ = X.XFree(prop.value);
 }
 
-pub fn xsettitle(p: ?[*:0]const u8) void {
-    var prop: c.XTextProperty = undefined;
-    var list: [*c]u8 = @constCast(p orelse be.opt_title.?);
-
-    if (c.Xutf8TextListToTextProperty(xw.dpy, &list, 1, c.XUTF8StringStyle, &prop) != c.Success)
-        return;
-    c.XSetWMName(xw.dpy, xw.win, &prop);
-    c.XSetTextProperty(xw.dpy, xw.win, &prop, xw.netwmname);
-    _ = c.XFree(prop.value);
+pub fn settitle(title: [*:0]const u8) void {
+    if (window != 0) settext(title, c.XA_WM_NAME, netwmname);
 }
 
-pub fn xstartdraw() bool {
-    return isSet(MODE_VISIBLE);
+pub fn seticontitle(title: [*:0]const u8) void {
+    if (window != 0) settext(title, c.XA_WM_ICON_NAME, netwmiconname);
 }
 
-pub fn xdrawline(line: Line, x1: i32, y1: i32, x2: i32) void {
-    drawline(line, x1, y1, x2, flint.DRAW_BG);
+fn seticon() void {
+    const f = c.fopen(build_options.icon ++ "", "rb") orelse return;
+    defer _ = c.fclose(f);
+    const buf = flint.xmalloc(u8, 1 << 20);
+    defer c.free(buf);
+    const n = c.fread(buf, 1, 1 << 20, f);
+    const img = kitty.decodepng(buf[0..n], false) orelse return;
+    defer c.free(img.px);
+    const count = @as(usize, img.w) * img.h;
+    const prop = flint.xmalloc(c_ulong, count + 2);
+    defer c.free(prop);
+    prop[0] = img.w;
+    prop[1] = img.h;
+    for (prop[2 .. count + 2], img.px[0..count]) |*out, v| out.* = v;
+    _ = X.XChangeProperty(dpy, window, atom("_NET_WM_ICON"), c.XA_CARDINAL, 32, c.PropModeReplace, @ptrCast(prop), @intCast(count + 2));
 }
 
-pub fn xdrawlinefg(line: Line, x1: i32, y1: i32, x2: i32) void {
-    drawline(line, x1, y1, x2, flint.DRAW_FG);
-}
-
-fn drawline(line: Line, x1: i32, y1: i32, x2: i32, firstmode: i32) void {
-    const numspecs_cached = xmakeglyphfontspecs(xw.specbuf, line + idx(x1), x2 - x1, x1, y1);
-
-    var dmode = firstmode;
-    while (dmode <= flint.DRAW_FG) : (dmode <<= 1) {
-        var specs = xw.specbuf;
-        var numspecs = numspecs_cached;
-        var i: i32 = 0;
-        var ox: i32 = 0;
-        var base: Glyph = .{};
-        var x = x1;
-        while (x < x2 and i < numspecs) : (x += 1) {
-            var g = line[idx(x)];
-            if (g.mode == flint.ATTR_WDUMMY) continue;
-            if (flint.selected(x, y1)) g.mode ^= flint.ATTR_REVERSE;
-            if (i > 0 and flint.attrcmp(base, g)) {
-                xdrawglyphfontspecs(specs, base, i, ox, y1, dmode);
-                specs += idx(i);
-                numspecs -= i;
-                i = 0;
-            }
-            if (i == 0) {
-                ox = x;
-                base = g;
-            }
-            i += 1;
-        }
-        if (i > 0) xdrawglyphfontspecs(specs, base, i, ox, y1, dmode);
-    }
-}
-
-const ImageHandle = be.ImageHandle;
-const Size = be.Size;
-
-pub fn xcellsize() Size {
-    return .{ .w = win.cw, .h = win.ch };
-}
-
-pub fn xtextarea() Size {
-    return .{ .w = win.tw, .h = win.th };
-}
-
-pub fn xcreateimage(pixels: [*]u32, w: u32, h: u32) ?ImageHandle {
-    const fmt = c.XRenderFindStandardFormat(xw.dpy, c.PictStandardARGB32);
-    if (fmt == null) return null;
-
-    const pixmap = c.XCreatePixmap(xw.dpy, xw.win, w, h, 32);
-    const gc = c.XCreateGC(xw.dpy, pixmap, 0, null);
-    defer _ = c.XFreeGC(xw.dpy, gc);
-
-    const img = c.XCreateImage(xw.dpy, null, 32, c.ZPixmap, 0, @ptrCast(pixels), w, h, 32, @intCast(w * 4));
-    if (img == null) {
-        _ = c.XFreePixmap(xw.dpy, pixmap);
-        return null;
-    }
-    img.*.byte_order = if (builtin.cpu.arch.endian() == .little) c.LSBFirst else c.MSBFirst;
-    _ = c.XPutImage(xw.dpy, pixmap, gc, img, 0, 0, 0, 0, w, h);
-    img.*.data = null;
-    _ = c.XFree(img);
-
-    const picture = c.XRenderCreatePicture(xw.dpy, pixmap, fmt, 0, null);
-    return .{ .a = pixmap, .b = picture };
-}
-
-pub fn xfreeimage(h: ImageHandle) void {
-    c.XRenderFreePicture(xw.dpy, h.b);
-    _ = c.XFreePixmap(xw.dpy, h.a);
-}
-
-pub fn xdrawimage(h: ImageHandle, w: i32, hgt: i32, px: i32, py: i32) void {
-    const bpx = config.borderpx;
-    var dx = bpx + px;
-    var dy = bpx + py;
-    var sx: i32 = 0;
-    var sy: i32 = 0;
-    var ww = w;
-    var hh = hgt;
-
-    if (dx < bpx) {
-        sx = bpx - dx;
-        ww -= sx;
-        dx = bpx;
-    }
-    if (dy < bpx) {
-        sy = bpx - dy;
-        hh -= sy;
-        dy = bpx;
-    }
-    ww = @min(ww, bpx + win.tw - dx);
-    hh = @min(hh, bpx + win.th - dy);
-    if (ww <= 0 or hh <= 0) return;
-
-    damage.add(dy, dy + hh);
-    c.XRenderComposite(xw.dpy, c.PictOpOver, h.b, c.None, c.XftDrawPicture(xw.draw), sx, sy, 0, 0, dx, dy, @intCast(ww), @intCast(hh));
-}
-
-pub fn xfinishdraw() void {
-    var bands: [be.Damage.MAX]be.Damage.Band = undefined;
-    for (damage.list(win.h, &bands)) |bd| {
-        _ = c.XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, 0, bd[0], @intCast(win.w), @intCast(bd[1] - bd[0]), 0, bd[0]);
-    }
-    damage.clear();
-    _ = c.XSetForeground(xw.dpy, dc.gc, dc.col[if (isSet(MODE_REVERSE)) config.defaultfg else config.defaultbg].pixel);
-}
-
-pub fn xximspot(x: i32, y: i32) void {
-    if (xw.xic == null) return;
-    var spot = c.XPoint{
-        .x = @intCast(config.borderpx + x * win.cw),
-        .y = @intCast(config.borderpx + (y + 1) * win.ch),
-    };
-    const attr = c.XVaCreateNestedList(0, xstr(c.XNSpotLocation), &spot, vnull);
-
-    _ = c.XSetICValues(xw.xic, xstr(c.XNPreeditAttributes), attr, vnull);
-    _ = c.XFree(attr);
-}
-
-fn expose(_: *c.XEvent) void {
-    damage.setfull();
-    flint.redraw();
-}
-
-fn visibility(ev: *c.XEvent) void {
-    const e = &ev.xvisibility;
-    if (e.state != c.VisibilityFullyObscured) win.mode |= MODE_VISIBLE else win.mode &= ~MODE_VISIBLE;
-}
-
-fn unmap(_: *c.XEvent) void {
-    win.mode &= ~MODE_VISIBLE;
-}
-
-pub fn xsetpointermotion(set: bool) void {
-    if (set) xw.attrs.event_mask |= c.PointerMotionMask else xw.attrs.event_mask &= ~@as(c_long, c.PointerMotionMask);
-    _ = c.XChangeWindowAttributes(xw.dpy, xw.win, c.CWEventMask, &xw.attrs);
-}
-
-pub fn xsetmode(set: bool, flags: u32) void {
-    const mode = win.mode;
-    if (set) win.mode |= flags else win.mode &= ~flags;
-    if ((flags & MODE_MOUSE) != 0) {
-        if ((win.mode & MODE_MOUSE) != 0) {
-            _ = c.XUndefineCursor(xw.dpy, xw.win);
-        } else {
-            _ = c.XDefineCursor(xw.dpy, xw.win, cursor);
-        }
-    }
-    if ((win.mode & MODE_REVERSE) != (mode & MODE_REVERSE))
-        flint.redraw();
-}
-
-pub fn xsetcursor(cursor_in: i32) bool {
-    const cur = if (cursor_in == 0) 1 else cursor_in;
-    if (!between(cur, 0, 8))
-        return true;
-    win.cursor = cur;
-    cursorblinks = win.cursor == 0 or win.cursor == 1 or
-        win.cursor == 3 or win.cursor == 5 or
-        win.cursor == 7;
-    return false;
-}
-
-fn xseturgency(add: bool) void {
-    const h = c.XGetWMHints(xw.dpy, xw.win);
+fn seturgency(add: bool) void {
+    const h = X.XGetWMHints(dpy, window);
     if (h == null) return;
     if (add) h.*.flags |= c.XUrgencyHint else h.*.flags &= ~@as(c_long, c.XUrgencyHint);
-    _ = c.XSetWMHints(xw.dpy, xw.win, h);
-    _ = c.XFree(h);
+    _ = X.XSetWMHints(dpy, window, h);
+    _ = X.XFree(h);
 }
 
-pub fn xbell() void {
-    if (!isSet(MODE_FOCUSED)) xseturgency(true);
-    if (config.bellvolume != 0)
-        _ = c.XkbBell(xw.dpy, xw.win, config.bellvolume, 0);
+pub fn bell() void {
+    if (!isSet(be.MODE_FOCUSED)) seturgency(true);
+    if (config.bellvolume != 0) _ = X.XkbBell(dpy, window, config.bellvolume, 0);
 }
 
-fn focus(ev: *c.XEvent) void {
-    const e = &ev.xfocus;
-
-    if (e.mode == c.NotifyGrab) return;
-
-    if (ev.type == c.FocusIn) {
-        if (xw.xic != null) c.XSetICFocus(xw.xic);
-        win.mode |= MODE_FOCUSED;
-        xseturgency(false);
-        if (isSet(MODE_FOCUS)) flint.ttywrite("\x1b[I", false);
-    } else {
-        if (xw.xic != null) c.XUnsetICFocus(xw.xic);
-        win.mode &= ~MODE_FOCUSED;
-        if (isSet(MODE_FOCUS)) flint.ttywrite("\x1b[O", false);
-    }
+fn setfocus(focused: bool) void {
+    if (xic != null) if (focused) X.XSetICFocus(xic) else X.XUnsetICFocus(xic);
+    if (focused) seturgency(false);
+    be.setfocus(focused);
 }
 
-const match = be.match;
-
-fn kpress(ev: *c.XEvent) void {
-    const e = &ev.xkey;
-    var ksym: c.KeySym = c.NoSymbol;
-    var buf: [32]u8 = undefined;
-    var status: c.Status = 0;
-
-    if (isSet(MODE_KBDLOCK)) return;
-
-    const len: usize = if (xw.xic != null)
-        @intCast(@max(0, c.XmbLookupString(xw.xic, e, &buf, buf.len, &ksym, &status)))
-    else
-        @intCast(@max(0, c.XLookupString(e, &buf, buf.len, &ksym, null)));
-
-    // Text committed by an input method has keycode 0, which has no symbol.
-    const group: c_int = @intCast((e.state >> 13) & 3);
-    const base = c.XkbKeycodeToKeysym(xw.dpy, @intCast(e.keycode), group, 0);
-    be.handlekey(ksym, base, e.state, buf[0..len], win.mode);
-}
-
-pub fn xisfocused() bool {
-    return isSet(MODE_FOCUSED);
-}
-
-fn cmessage(e: *c.XEvent) void {
-    if (e.xclient.message_type == xw.xembed and e.xclient.format == 32) {
-        if (e.xclient.data.l[1] == XEMBED_FOCUS_IN) {
-            win.mode |= MODE_FOCUSED;
-            xseturgency(false);
-        } else if (e.xclient.data.l[1] == XEMBED_FOCUS_OUT) {
-            win.mode &= ~MODE_FOCUSED;
-        }
-    } else if (@as(c.Atom, @bitCast(e.xclient.data.l[0])) == xw.wmdeletewin) {
+fn message(e: *c.XEvent) void {
+    const m = &e.xclient;
+    if (m.message_type == xembed and m.format == 32) {
+        if (m.data.l[1] == XEMBED_FOCUS_IN) setfocus(true);
+        if (m.data.l[1] == XEMBED_FOCUS_OUT) setfocus(false);
+    } else if (@as(c.Atom, @bitCast(m.data.l[0])) == wmdeletewin) {
         flint.ttyhangup();
         c.exit(0);
     }
 }
 
-fn resize(e: *c.XEvent) void {
-    if (e.xconfigure.width == win.w and e.xconfigure.height == win.h) return;
-    cresize(e.xconfigure.width, e.xconfigure.height);
-}
-
-fn run() void {
-    var ev: c.XEvent = undefined;
-    var w = win.w;
-    var h = win.h;
-    var rfd: c.fd_set = undefined;
-    const xfd = c.XConnectionNumber(xw.dpy);
-    var seltv: c.struct_timespec = undefined;
-    var now: c.struct_timespec = undefined;
-    var lastblink: c.struct_timespec = .{};
-    var trigger: c.struct_timespec = .{};
-    const blinktimeout: f64 = @floatFromInt(config.blinktimeout);
-
-    while (true) {
-        _ = c.XNextEvent(xw.dpy, &ev);
-        if (c.XFilterEvent(&ev, c.None) == 0 and ev.type == c.ConfigureNotify) {
-            w = ev.xconfigure.width;
-            h = ev.xconfigure.height;
-        }
-        if (ev.type == c.MapNotify) break;
+fn handle(e: *c.XEvent) void {
+    if (shmevent >= 0 and e.type == shmevent) {
+        busy = false;
+        if (waiting) be.drawnow = true;
+        return;
     }
-
-    const ttyfd = flint.ttynew(be.opt_line, config.shell, be.opt_io, be.opt_cmd);
-    cresize(w, h);
-
-    var timeout: f64 = -1;
-    var drawing = false;
-    while (true) {
-        if (be.takereload()) doreload();
-
-        flint.fdZero(&rfd);
-        flint.fdSet(ttyfd, &rfd);
-        flint.fdSet(xfd, &rfd);
-
-        if (c.XPending(xw.dpy) != 0)
-            timeout = 0;
-
-        seltv.tv_sec = @intFromFloat(@trunc(timeout / 1e3));
-        seltv.tv_nsec = @intFromFloat(1e6 * (timeout - 1e3 * @as(f64, @floatFromInt(seltv.tv_sec))));
-        const tv: ?*const c.struct_timespec = if (timeout >= 0) &seltv else null;
-
-        if (c.pselect(@max(xfd, ttyfd) + 1, &rfd, null, null, tv, null) < 0) {
-            if (flint.errno() == c.EINTR) continue;
-            die("select failed: {s}\n", .{flint.strerr()});
-        }
-        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
-
-        const ttyready = flint.fdIsSet(ttyfd, &rfd);
-        if (ttyready) _ = flint.ttyread();
-
-        var xev = false;
-        while (c.XPending(xw.dpy) != 0) {
-            xev = true;
-            _ = c.XNextEvent(xw.dpy, &ev);
-            if (c.XFilterEvent(&ev, c.None) != 0) continue;
-            if (ev.type >= 0 and ev.type < c.LASTEvent) {
-                if (handler[idx(ev.type)]) |hfn| hfn(&ev);
-            }
-        }
-
-        const animating = flint.smoothstep();
-        if ((ttyready or xev) and !animating) {
-            if (!drawing) {
-                trigger = now;
-                if (isSet(MODE_BLINK)) win.mode ^= MODE_BLINK;
-                lastblink = now;
-                drawing = true;
-            }
-            timeout = (config.maxlatency - timediff(now, trigger)) / config.maxlatency * config.minlatency;
-            if (timeout > 0) continue;
-        }
-
-        timeout = -1;
-        if (blinktimeout != 0 and (cursorblinks or flint.tattrset(flint.ATTR_BLINK))) {
-            timeout = blinktimeout - timediff(now, lastblink);
-            if (timeout <= 0) {
-                if (-timeout > blinktimeout)
-                    win.mode |= MODE_BLINK;
-                win.mode ^= MODE_BLINK;
-                flint.tsetdirtattr(flint.ATTR_BLINK);
-                lastblink = now;
-                timeout = blinktimeout;
-            }
-        }
-
-        if (flint.smoothactive()) timeout = if (timeout < 0) 8 else @min(timeout, 8);
-        flint.draw();
-        _ = c.XFlush(xw.dpy);
-        drawing = false;
+    switch (e.type) {
+        c.KeyPress, c.ButtonPress, c.ButtonRelease, c.MotionNotify, c.SelectionNotify, c.PropertyNotify => be.activity = true,
+        else => {},
+    }
+    switch (e.type) {
+        c.KeyPress => keypress(e),
+        c.ButtonPress, c.ButtonRelease => button(e),
+        c.MotionNotify => motion(e),
+        c.ConfigureNotify => configure(e),
+        c.Expose => expose(e),
+        c.VisibilityNotify => visibility(e),
+        c.UnmapNotify => unmap(e),
+        c.FocusIn => if (e.xfocus.mode != c.NotifyGrab) setfocus(true),
+        c.FocusOut => if (e.xfocus.mode != c.NotifyGrab) setfocus(false),
+        c.ClientMessage => message(e),
+        c.SelectionNotify => selnotify(e),
+        c.SelectionRequest => selrequest(e),
+        c.PropertyNotify => propnotify(e),
+        else => {},
     }
 }
 
-fn doreload() void {
-    conffile.load();
+/// Adds the file descriptors that events come from to fds.
+pub fn prepare(fds: []c.struct_pollfd) usize {
+    fds[0] = .{ .fd = X.XConnectionNumber(dpy), .events = c.POLLIN, .revents = 0 };
+    // Some events may have been read already, which poll does not know.
+    drain();
+    return 1;
+}
 
-    xloadcols();
-    xunloadfonts();
-    usedfont = be.opt_font orelse config.font;
-    xloadfonts(usedfont, 0);
-    xloadsparefonts();
-    _ = xsetcursor(@intCast(config.cursorshape));
+pub fn dispatch(_: []const c.struct_pollfd) void {
+    drain();
+}
 
-    cresize(win.w, win.h);
-    xclearwin();
-    flint.redraw();
-    xhints();
+fn drain() void {
+    while (X.XPending(dpy) != 0) {
+        var e: c.XEvent = undefined;
+        _ = X.XNextEvent(dpy, &e);
+        if (!ximtried and e.type == c.KeyPress) openim();
+        if (X.XFilterEvent(&e, c.None) == 0) handle(&e);
+    }
+}
+
+fn makewindow() void {
+    scr = X.XDefaultScreen(dpy);
+    var parent: c.Window = 0;
+    if (be.opt_embed) |e| parent = @bitCast(c.strtol(e, null, 0));
+    if (parent == 0) parent = X.XRootWindow(dpy, scr);
+
+    // Only with 32 bits can the background be transparent.
+    if (X.XMatchVisualInfo(dpy, scr, 32, c.TrueColor, &vis) == 0 and
+        X.XMatchVisualInfo(dpy, scr, 24, c.TrueColor, &vis) == 0)
+        die("unsupported display: flint needs 24 or 32 bit colors\n", .{});
+
+    attrs.background_pixel = render.background();
+    attrs.border_pixel = attrs.background_pixel;
+    attrs.bit_gravity = c.NorthWestGravity;
+    attrs.event_mask = c.FocusChangeMask | c.KeyPressMask | c.ExposureMask |
+        c.VisibilityChangeMask | c.StructureNotifyMask |
+        c.ButtonMotionMask | c.ButtonPressMask | c.ButtonReleaseMask;
+    attrs.colormap = X.XCreateColormap(dpy, parent, vis.visual, c.None);
+    window = X.XCreateWindow(dpy, parent, 0, 0, 1, 1, 0, vis.depth, c.InputOutput, vis.visual, c.CWBackPixel | c.CWBorderPixel | c.CWBitGravity | c.CWEventMask | c.CWColormap, &attrs);
+    gc = X.XCreateGC(dpy, window, 0, null);
+}
+
+fn xcolor(i: u32, default: u32) c.XColor {
+    const name = if (i < config.colorname.len) config.colorname[i] else null;
+    const v = (if (name) |n| render.parsecolor(n) else null) orelse default;
+    return .{
+        .red = @intCast((v >> 16 & 0xff) * 257),
+        .green = @intCast((v >> 8 & 0xff) * 257),
+        .blue = @intCast((v & 0xff) * 257),
+    };
 }
 
 pub fn start() void {
-    xw.l = be.geom_x;
-    xw.t = be.geom_y;
-    xw.gm = be.geom_mask;
-    xw.isfixed = be.opt_fixed;
+    X = dynlib.load(Xlib, &.{ "libX11.so.6", "libX11.so" }) orelse die("can't load libX11: {s}\n", .{std.mem.span(c.dlerror())});
+    _ = X.XSetLocaleModifiers("");
+    dpy = X.XOpenDisplay(null) orelse die("Can't open display\n", .{});
+    if (dynlib.load(Shm, &.{ "libXext.so.6", "libXext.so" })) |shm| {
+        if (shm.XShmQueryExtension(dpy) != 0) {
+            xshm = shm;
+            shmevent = shm.XShmGetEventBase(dpy) + c.ShmCompletion;
+        }
+    }
+    win.mode = be.MODE_NUMLOCK;
+    render.loadcols();
+    makewindow();
 
-    _ = c.XSetLocaleModifiers("");
-    xw.dpy = c.XOpenDisplay(null) orelse die("Can't open display\n", .{});
+    // The shell starts while the fonts are loaded.
+    var buf: [32]u8 = undefined;
+    _ = c.setenv("WINDOWID", flint.fmtZ(&buf, "{d}", .{window}).ptr, 1);
+    const ttyfd = flint.ttynew(be.opt_line, config.shell, be.opt_io, be.opt_cmd);
 
+    render.loadfonts(be.opt_font orelse config.font, 0);
     flint.tnew(@intCast(config.cols), @intCast(config.rows));
-    xinit(config.cols, config.rows);
-    xsetenv();
     flint.selinit();
-    run();
+    be.defaultsize();
+    if ((be.geom_mask & c.XNegative) != 0) be.geom_x += X.XDisplayWidth(dpy, scr) - win.w - 2;
+    if ((be.geom_mask & c.YNegative) != 0) be.geom_y += X.XDisplayHeight(dpy, scr) - win.h - 2;
+    _ = X.XMoveWindow(dpy, window, be.geom_x, be.geom_y);
+    _ = X.XResizeWindow(dpy, window, @intCast(win.w), @intCast(win.h));
+
+    cursor = X.XCreateFontCursor(dpy, config.mouseshape);
+    var fg = xcolor(config.mousefg, 0xffffff);
+    var bg = xcolor(config.mousebg, 0);
+    _ = X.XRecolorCursor(dpy, cursor, &fg, &bg);
+    setpointer(true);
+
+    xembed = atom("_XEMBED");
+    wmdeletewin = atom("WM_DELETE_WINDOW");
+    netwmname = atom("_NET_WM_NAME");
+    netwmiconname = atom("_NET_WM_ICON_NAME");
+    clipboard = atom("CLIPBOARD");
+    utf8string = atom("UTF8_STRING");
+    incr = atom("INCR");
+    targets = atom("TARGETS");
+    _ = X.XSetWMProtocols(dpy, window, &wmdeletewin, 1);
+    const pid: c_long = c.getpid();
+    _ = X.XChangeProperty(dpy, window, atom("_NET_WM_PID"), c.XA_CARDINAL, 32, c.PropModeReplace, @ptrCast(&pid), 1);
+    be.xsettitle(null);
+    be.resize(0, 0);
+    _ = X.XMapWindow(dpy, window);
+    _ = X.XFlush(dpy);
+    seticon();
+    be.run(@This(), ttyfd);
 }

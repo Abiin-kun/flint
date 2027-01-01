@@ -2,15 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const flint = @import("flint.zig");
 
-pub const Image = struct {
-    pixels: [*]u32,
-    width: u32,
-    height: u32,
-
-    pub fn deinit(self: Image) void {
-        c.free(self.pixels);
-    }
-};
+const Pixmap = @import("render.zig").Pixmap;
 
 const MAX_DIM = 8192;
 const MAX_PIXELS = 4096 * 4096;
@@ -109,14 +101,12 @@ const Decoder = struct {
 
     fn put(d: *Decoder, bits: u8, rep: usize) void {
         if (bits != 0) {
-            var top: usize = 5;
-            while ((bits >> @intCast(top)) & 1 == 0) top -= 1;
+            const top: usize = 7 - @clz(bits);
             if (!d.ensure(d.x + rep, d.y + top + 1)) return;
-            const px = d.pix.?;
-            for (0..6) |b| {
-                if ((bits >> @intCast(b)) & 1 == 0) continue;
-                const row = px[(d.y + b) * d.stride ..];
-                @memset(row[d.x .. d.x + rep], d.color);
+            var left = bits;
+            while (left != 0) : (left &= left - 1) {
+                const row = d.pix.? + (d.y + @ctz(left)) * d.stride + d.x;
+                if (rep == 1) row[0] = d.color else @memset(row[0..rep], d.color);
             }
             d.height = @max(d.height, d.y + top + 1);
         }
@@ -150,7 +140,7 @@ fn params(data: []const u8, i: *usize, out: []u32) usize {
     return @min(n, out.len);
 }
 
-pub fn decode(data: []const u8, transparent: bool) ?Image {
+pub fn decode(data: []const u8, transparent: bool) ?*Pixmap {
     var d = Decoder{ .palette = undefined, .color = default_palette[0] };
     @memcpy(d.palette[0..16], &default_palette);
     for (16..256) |i| d.palette[i] = rgb(0, 0, 0);
@@ -213,14 +203,12 @@ pub fn decode(data: []const u8, transparent: bool) ?Image {
         return null;
     }
     const pix = d.pix.?;
-    defer c.free(pix);
-
-    const out: [*]u32 = @ptrCast(@alignCast(c.malloc(w * h * @sizeOf(u32)) orelse return null));
     const bg = if (transparent) 0 else d.palette[0];
+    // Close the gaps between the rows.
     for (0..h) |r| {
-        const srow = pix[r * d.stride ..][0..w];
-        const drow = out[r * w ..][0..w];
-        for (srow, drow) |s, *o| o.* = if (s == 0) bg else s;
+        const src = pix[r * d.stride ..][0..w];
+        for (src, pix + r * w) |s, *o| o.* = if (s == 0) bg else s;
     }
-    return .{ .pixels = out, .width = @intCast(w), .height = @intCast(h) };
+    const small = c.realloc(pix, w * h * @sizeOf(u32));
+    return .create(if (small) |p| @ptrCast(@alignCast(p)) else pix, @intCast(w), @intCast(h));
 }

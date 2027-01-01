@@ -3,6 +3,8 @@ const c = @import("c");
 const build_options = @import("build_options");
 const flint = @import("flint.zig");
 const config = @import("config.zig");
+const conffile = @import("conffile.zig");
+const render = @import("render.zig");
 const x = @import("x.zig");
 const wl = if (build_options.wayland) @import("wl.zig") else struct {};
 
@@ -97,6 +99,7 @@ pub var reload_pending: bool = false;
 
 pub fn reloadhandler(_: c_int) callconv(.c) void {
     @atomicStore(bool, &reload_pending, true, .seq_cst);
+    flint.wakeup();
 }
 
 pub fn takereload() bool {
@@ -212,7 +215,7 @@ fn kittykey(buf: []u8, ksym: c.KeySym, base: c.KeySym, state: u32) ?[]const u8 {
     return std.fmt.bufPrint(buf, "\x1b[{d}{c}", .{ num, final }) catch unreachable;
 }
 
-pub fn handlekey(ksym: c.KeySym, base: c.KeySym, state: u32, text_in: []const u8, mode: u32) void {
+pub fn handlekey(ksym: c.KeySym, base: c.KeySym, state: u32, text: []const u8, mode: u32) void {
     if ((mode & MODE_KBDLOCK) != 0) return;
 
     for (&config.shortcuts) |*bp| {
@@ -235,24 +238,19 @@ pub fn handlekey(ksym: c.KeySym, base: c.KeySym, state: u32, text_in: []const u8
         return;
     }
 
-    if (text_in.len == 0) return;
-    var buf: [64]u8 = undefined;
-    var len: usize = @min(text_in.len, buf.len - 1);
-    @memcpy(buf[0..len], text_in[0..len]);
-    if (len == 1 and (state & c.Mod1Mask) != 0) {
-        if ((mode & MODE_8BIT) != 0) {
-            const sb: i8 = @bitCast(buf[0]);
-            if (sb < 0o177) {
-                const cp: flint.Rune = @bitCast(@as(i32, sb) | 0x80);
-                len = flint.utf8encode(cp, &buf);
-            }
-        } else {
-            buf[1] = buf[0];
-            buf[0] = 0x1b;
-            len = 2;
-        }
+    // Shift and such have no text.
+    if (text.len == 0) return;
+    if (text.len != 1 or (state & c.Mod1Mask) == 0) return flint.ttywrite(text, true);
+
+    // Alt with a key sends an escape in front of it, or sets its top bit.
+    var buf: [flint.UTF_SIZ + 1]u8 = undefined;
+    if ((mode & MODE_8BIT) == 0) {
+        flint.ttywrite(&.{ 0x1b, text[0] }, true);
+    } else if (text[0] < 0o177) {
+        flint.ttywrite(buf[0..flint.utf8encode(text[0] | 0x80, &buf)], true);
+    } else {
+        flint.ttywrite(text, true);
     }
-    flint.ttywrite(buf[0..len], true);
 }
 
 pub const MouseEvent = enum { press, release, motion };
@@ -323,6 +321,276 @@ inline fn isWl() bool {
     return build_options.wayland and kind == .wayland;
 }
 
+inline fn isSet(flag: u32) bool {
+    return render.isSet(flag);
+}
+
+// What every backend does in the same way.
+
+const win = &render.win;
+
+pub fn numlock(_: *const Arg) void {
+    win.mode ^= MODE_NUMLOCK;
+}
+
+pub fn changealpha(arg: *const Arg) void {
+    if (config.alpha > 1 and arg.f == 2) config.alpha = 1;
+    if ((config.alpha > 0 and arg.f < 0) or (config.alpha < 1 and arg.f > 0)) config.alpha += arg.f;
+    config.alpha = flint.limit(config.alpha, 0, 1);
+    opt_alpha = null;
+    render.loadcols();
+    flint.redraw();
+}
+
+pub fn zoom(arg: *const Arg) void {
+    zoomabs(&Arg{ .f = @floatCast(@max(2, render.fontsize + arg.f)) });
+}
+
+pub fn zoomabs(arg: *const Arg) void {
+    render.loadfonts(opt_font orelse config.font, arg.f);
+    resize(0, 0);
+    flint.redraw();
+}
+
+pub fn zoomreset(_: *const Arg) void {
+    if (render.defaultfontsize > 0) zoomabs(&Arg{ .f = @floatCast(render.defaultfontsize) });
+}
+
+/// Adapts to a new size of the window, or of the cells if it is 0.
+pub fn resize(w: i32, h: i32) void {
+    if (w != 0) win.w = w;
+    if (h != 0) win.h = h;
+    const col = @max(1, @divTrunc(win.w - 2 * config.borderpx, win.cw));
+    const row = @max(1, @divTrunc(win.h - 2 * config.borderpx, win.ch));
+    flint.tresize(col, row);
+    win.tw = col * win.cw;
+    win.th = row * win.ch;
+    if (isWl()) wl.resized() else x.resized();
+    flint.ttyresize(win.tw, win.th);
+}
+
+/// The size of a window that fits the terminal in the config.
+pub fn defaultsize() void {
+    win.w = 2 * config.borderpx + @as(i32, @intCast(config.cols)) * win.cw;
+    win.h = 2 * config.borderpx + @as(i32, @intCast(config.rows)) * win.ch;
+}
+
+fn reload() void {
+    conffile.load();
+    render.loadcols();
+    render.loadfonts(opt_font orelse config.font, 0);
+    _ = xsetcursor(@intCast(config.cursorshape));
+    resize(0, 0);
+    flint.redraw();
+}
+
+/// Passes on text that was pasted. It may come in parts.
+pub fn paste(data: []u8, first: bool, last: bool) void {
+    const bracketed = isSet(MODE_BRCKTPASTE);
+    if (first and bracketed) flint.ttywrite("\x1b[200~", false);
+    var n: usize = 0;
+    for (data) |b| {
+        // An escape sequence in the text could end the paste early, and what
+        // follows would be taken for typed in.
+        if (b == 0x1b and bracketed) continue;
+        data[n] = if (b == '\n') '\r' else b;
+        n += 1;
+    }
+    flint.ttywrite(data[0..n], true);
+    if (last and bracketed) flint.ttywrite("\x1b[201~", false);
+}
+
+/// Where the mouse is, in pixels.
+pub const Point = struct { x: i32, y: i32 };
+
+fn cellat(p: Point) Point {
+    return .{
+        .x = @divTrunc(flint.limit(p.x - config.borderpx, 0, win.tw - 1), win.cw),
+        .y = @divTrunc(flint.limit(p.y - config.borderpx - flint.scrolloffset(), 0, win.th - 1), win.ch),
+    };
+}
+
+// Whether the program gets to see what the mouse does.
+fn reportsmouse(state: u32) bool {
+    return isSet(MODE_MOUSE) and (state & config.forceselmod) == 0;
+}
+
+fn mousesel(state_in: u32, p: Point, done: bool) void {
+    var seltype = flint.SEL_REGULAR;
+    const state = state_in & ~(@as(u32, c.Button1Mask) | config.forceselmod);
+    for (config.selmasks[1..], 1..) |mask, t| {
+        if (match(mask, state)) {
+            seltype = @intCast(t);
+            break;
+        }
+    }
+    const at = cellat(p);
+    flint.selextend(at.x, at.y, seltype, done);
+    if (done) xsetsel(flint.getsel());
+}
+
+var clicks: [2]i64 = @splat(-(1 << 60));
+
+pub fn buttonpress(button: u32, state: u32, p: Point) void {
+    const at = cellat(p);
+    if (reportsmouse(state)) return mousereport(.press, @intCast(button), state, at.x, at.y, win.mode);
+    if (flint.tisaltscr()) {
+        for (&config.mshortcuts) |*ms| {
+            if (button == ms.b and match(ms.mask, state)) return flint.ttywrite(ms.s, true);
+        }
+    }
+    for (&config.mkeys) |*mk| {
+        if (button == mk.b and match(mk.mask, state)) return mk.func(&mk.arg);
+    }
+    if (button != 1) return;
+    const now = clock();
+    var snap: i32 = 0;
+    if (now - clicks[1] <= @as(i64, config.tripleclicktimeout) * ms_) {
+        snap = flint.SNAP_LINE;
+    } else if (now - clicks[0] <= @as(i64, config.doubleclicktimeout) * ms_) {
+        snap = flint.SNAP_WORD;
+    }
+    clicks[1] = clicks[0];
+    clicks[0] = now;
+    flint.selstart(at.x, at.y, snap);
+}
+
+pub fn buttonrelease(button: u32, state: u32, p: Point) void {
+    if (reportsmouse(state)) {
+        const at = cellat(p);
+        return mousereport(.release, @intCast(button), state, at.x, at.y, win.mode);
+    }
+    if (button == 3) selpaste(&Arg{ .i = 0 }) else if (button == 1) mousesel(state, p, true);
+}
+
+/// The mouse moved. down tells whether that can be for selecting text.
+pub fn mousemotion(state: u32, p: Point, down: bool) void {
+    if (reportsmouse(state)) {
+        const at = cellat(p);
+        return mousereport(.motion, 0, state, at.x, at.y, win.mode);
+    }
+    if (down) mousesel(state, p, false);
+}
+
+pub fn setfocus(focused: bool) void {
+    if (focused) win.mode |= MODE_FOCUSED else win.mode &= ~MODE_FOCUSED;
+    if (isSet(MODE_FOCUS)) flint.ttywrite(if (focused) "\x1b[I" else "\x1b[O", false);
+    activity = true;
+}
+
+// The event loop.
+
+const ms_ = 1000 * 1000;
+
+pub fn clock() i64 {
+    var t: c.struct_timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &t);
+    return @as(i64, t.tv_sec) * 1000 * ms_ + t.tv_nsec;
+}
+
+/// Something happened that may change what is shown. More may follow shortly,
+/// so the event loop waits a moment before it draws.
+pub var activity = false;
+/// The window can be drawn to again after an attempt to do so failed.
+pub var drawnow = false;
+
+// After this long without anything to do, memory that only helps while busy is
+// given back.
+const IDLE = 3000 * ms_;
+
+pub fn run(comptime B: type, ttyfd: c_int) noreturn {
+    const never = std.math.maxInt(i64);
+    // When to go on even if nothing happens.
+    var next: i64 = never;
+    var drawing = false;
+    var trigger: i64 = 0;
+    var lastblink: i64 = clock();
+    var lastactive = lastblink;
+    var idle = false;
+    while (true) {
+        if (takereload()) reload();
+
+        var fds: [12]c.struct_pollfd = undefined;
+        fds[0] = .{ .fd = ttyfd, .events = c.POLLIN, .revents = 0 };
+        if (flint.ttypending()) fds[0].events |= c.POLLOUT;
+        fds[1] = .{ .fd = flint.wakefd, .events = c.POLLIN, .revents = 0 };
+        const nfds = 2 + B.prepare(fds[2..]);
+        if (activity or drawnow) next = 0;
+        var until = next;
+        const before = clock();
+        if (!idle) {
+            if (before < lastactive + IDLE) {
+                until = @min(until, lastactive + IDLE);
+            } else if (next != 0) {
+                idle = true;
+                render.idle();
+                B.idle();
+            }
+        }
+        const ms: c_int = if (until == never)
+            -1
+        else
+            @intCast(std.math.clamp(@divTrunc(until - before + ms_ - 1, ms_), 0, 1 << 30));
+        const n = c.poll(&fds, @intCast(nfds), ms);
+        if (n < 0) {
+            if (flint.errno() != c.EINTR) flint.die("poll failed: {s}\n", .{flint.strerr()});
+            for (fds[0..nfds]) |*fd| fd.revents = 0;
+        }
+        const now = clock();
+
+        const tty = fds[0].revents;
+        if (tty & c.POLLOUT != 0) flint.ttyflush();
+        if (tty & ~@as(c_short, c.POLLOUT) != 0) {
+            flint.ttyread();
+            activity = true;
+        }
+        if (fds[1].revents != 0) flint.wakehandle();
+        B.dispatch(fds[2..nfds]);
+
+        const active = activity;
+        activity = false;
+        if (now < next and !active and !drawnow and !flint.smoothactive()) continue;
+        if (active or drawnow) {
+            lastactive = now;
+            idle = false;
+        }
+        const animating = flint.smoothstep();
+        if (active and !animating) {
+            if (!drawing) {
+                drawing = true;
+                trigger = now;
+                // Keep the cursor visible while typing.
+                win.mode &= ~MODE_BLINK;
+                lastblink = now;
+            }
+            const waited = @as(f64, @floatFromInt(now - trigger)) / ms_;
+            const left = (config.maxlatency - waited) / @max(config.maxlatency, 0.001) * config.minlatency;
+            next = now + @as(i64, @intFromFloat(left * ms_));
+            if (next > now and !drawnow) continue;
+        }
+
+        next = never;
+        const blinks = render.cursorblinks() and isSet(MODE_FOCUSED) and !isSet(MODE_HIDE);
+        if (config.blinktimeout != 0 and (blinks or flint.tblinks())) {
+            const every = @as(i64, config.blinktimeout) * ms_;
+            if (now - lastblink >= every) {
+                win.mode ^= MODE_BLINK;
+                flint.tblinkdirt();
+                lastblink = now;
+            }
+            next = lastblink + every;
+        } else {
+            win.mode &= ~MODE_BLINK;
+        }
+        if (flint.smoothactive()) next = @min(next, now + 8 * ms_);
+        drawnow = false;
+        flint.draw();
+        drawing = false;
+    }
+}
+
+// What they do differently.
+
 pub fn clipcopy(a: *const Arg) void {
     if (isWl()) wl.clipcopy(a) else x.clipcopy(a);
 }
@@ -332,93 +600,72 @@ pub fn clippaste(a: *const Arg) void {
 pub fn selpaste(a: *const Arg) void {
     if (isWl()) wl.selpaste(a) else x.selpaste(a);
 }
-pub fn numlock(a: *const Arg) void {
-    if (isWl()) wl.numlock(a) else x.numlock(a);
-}
-pub fn changealpha(a: *const Arg) void {
-    if (isWl()) wl.changealpha(a) else x.changealpha(a);
-}
-pub fn zoom(a: *const Arg) void {
-    if (isWl()) wl.zoom(a) else x.zoom(a);
-}
-pub fn zoomabs(a: *const Arg) void {
-    if (isWl()) wl.zoomabs(a) else x.zoomabs(a);
-}
-pub fn zoomreset(a: *const Arg) void {
-    if (isWl()) wl.zoomreset(a) else x.zoomreset(a);
-}
-
 pub fn xclipcopy() void {
-    if (isWl()) wl.xclipcopy() else x.xclipcopy();
+    clipcopy(&Arg{ .i = 0 });
 }
+/// Makes str, from malloc, the selected text. Does nothing if it is null.
 pub fn xsetsel(str: ?[*:0]u8) void {
-    if (isWl()) wl.xsetsel(str) else x.xsetsel(str);
-}
-pub fn xloadcols() void {
-    if (isWl()) wl.xloadcols() else x.xloadcols();
-}
-pub fn xsetcolorname(i: i32, name: ?[*:0]const u8) bool {
-    return if (isWl()) wl.xsetcolorname(i, name) else x.xsetcolorname(i, name);
-}
-pub fn xclearborders() void {
-    if (isWl()) wl.xclearborders() else x.xclearborders();
-}
-pub fn xclearwin() void {
-    if (isWl()) wl.xclearwin() else x.xclearwin();
-}
-pub fn xdrawcursor(cx: i32, cy: i32, g: Glyph, ox: i32, oy: i32, og: Glyph, line: Line, len: i32) void {
-    if (isWl()) wl.xdrawcursor(cx, cy, g, ox, oy, og, line, len) else x.xdrawcursor(cx, cy, g, ox, oy, og, line, len);
+    const s = str orelse return;
+    if (isWl()) wl.setsel(s) else x.setsel(s);
 }
 pub fn xseticontitle(p: ?[*:0]const u8) void {
-    if (isWl()) wl.xseticontitle(p) else x.xseticontitle(p);
+    if (!isWl()) x.seticontitle(p orelse opt_title.?);
 }
 pub fn xsettitle(p: ?[*:0]const u8) void {
-    if (isWl()) wl.xsettitle(p) else x.xsettitle(p);
+    const t = p orelse opt_title.?;
+    if (isWl()) wl.settitle(t) else x.settitle(t);
 }
 pub fn xstartdraw() bool {
-    return if (isWl()) wl.xstartdraw() else x.xstartdraw();
-}
-pub fn xdrawline(line: Line, x1: i32, y1: i32, x2: i32) void {
-    if (isWl()) wl.xdrawline(line, x1, y1, x2) else x.xdrawline(line, x1, y1, x2);
-}
-pub fn xdrawlinefg(line: Line, x1: i32, y1: i32, x2: i32) void {
-    if (isWl()) wl.xdrawlinefg(line, x1, y1, x2) else x.xdrawlinefg(line, x1, y1, x2);
-}
-pub fn xcellsize() Size {
-    return if (isWl()) wl.xcellsize() else x.xcellsize();
-}
-pub fn xtextarea() Size {
-    return if (isWl()) wl.xtextarea() else x.xtextarea();
-}
-pub fn xcreateimage(pixels: [*]u32, w: u32, h: u32) ?ImageHandle {
-    return if (isWl()) wl.xcreateimage(pixels, w, h) else x.xcreateimage(pixels, w, h);
-}
-pub fn xfreeimage(h: ImageHandle) void {
-    if (isWl()) wl.xfreeimage(h) else x.xfreeimage(h);
-}
-pub fn xdrawimage(h: ImageHandle, w: i32, hgt: i32, px: i32, py: i32) void {
-    if (isWl()) wl.xdrawimage(h, w, hgt, px, py) else x.xdrawimage(h, w, hgt, px, py);
+    return if (isWl()) wl.startdraw() else x.startdraw();
 }
 pub fn xfinishdraw() void {
-    if (isWl()) wl.xfinishdraw() else x.xfinishdraw();
+    if (isWl()) wl.finishdraw() else x.finishdraw();
 }
 pub fn xximspot(px: i32, py: i32) void {
-    if (isWl()) wl.xximspot(px, py) else x.xximspot(px, py);
+    if (!isWl()) x.ximspot(px, py);
 }
 pub fn xsetpointermotion(set: bool) void {
-    if (isWl()) wl.xsetpointermotion(set) else x.xsetpointermotion(set);
-}
-pub fn xsetmode(set: bool, flags: u32) void {
-    if (isWl()) wl.xsetmode(set, flags) else x.xsetmode(set, flags);
-}
-pub fn xsetcursor(cursor: i32) bool {
-    return if (isWl()) wl.xsetcursor(cursor) else x.xsetcursor(cursor);
+    if (!isWl()) x.setpointermotion(set);
 }
 pub fn xbell() void {
-    if (isWl()) wl.xbell() else x.xbell();
+    if (!isWl()) x.bell();
 }
+/// Adds what the display says about fonts to what is being looked for.
+pub fn fontdefaults(pat: ?*c.FcPattern) void {
+    if (!isWl()) x.fontdefaults(pat);
+}
+
 pub fn xisfocused() bool {
-    return if (isWl()) wl.xisfocused() else x.xisfocused();
+    return isSet(MODE_FOCUSED);
+}
+
+pub fn xsetmode(set: bool, flags: u32) void {
+    const mode = win.mode;
+    if (set) win.mode |= flags else win.mode &= ~flags;
+    if (!isWl() and (flags & MODE_MOUSE) != 0) x.setpointer((win.mode & MODE_MOUSE) == 0);
+    if ((win.mode ^ mode) & MODE_REVERSE != 0) flint.forgetdrawn();
+}
+
+pub fn xsetcursor(cursor: i32) bool {
+    if (!flint.between(cursor, 0, 8)) return true;
+    win.cursor = if (cursor == 0) 1 else cursor;
+    return false;
+}
+
+pub const xloadcols = render.loadcols;
+pub const xsetcolorname = render.setcolorname;
+pub const xdrawline = render.drawline;
+pub const xdrawcursor = render.drawcursor;
+pub const xcursorlook = render.cursorlook;
+pub const xmoverows = render.moverows;
+pub const xdrawimage = render.drawimage;
+pub const Pixmap = render.Pixmap;
+
+pub fn xcellsize() Size {
+    return .{ .w = win.cw, .h = win.ch };
+}
+pub fn xtextarea() Size {
+    return .{ .w = win.tw, .h = win.th };
 }
 
 pub const Damage = struct {
