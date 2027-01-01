@@ -54,6 +54,7 @@ var running = false;
 var closed = false;
 /// The size the compositor asked for; 0 leaves it to us.
 var configured = false;
+var reconfigured = false;
 var want_w: i32 = 0;
 var want_h: i32 = 0;
 
@@ -894,7 +895,14 @@ const wm_base_listener = c.struct_xdg_wm_base_listener{ .ping = wm_ping };
 fn xsurface_configure(_: ?*anyopaque, xs: ?*c.struct_xdg_surface, serial: u32) callconv(.c) void {
     c.xdg_surface_ack_configure(xs, serial);
     configured = true;
-    if (!running) return;
+    reconfigured = true;
+}
+
+// Dragging an edge of the window gives many sizes, and only the last one that
+// has arrived matters.
+fn followsize() void {
+    if (!reconfigured) return;
+    reconfigured = false;
     const w = if (want_w > 0) want_w else win.w;
     const h = if (want_h > 0) want_h else win.h;
     if (w != win.w or h != win.h) return be.resize(w, h);
@@ -966,6 +974,7 @@ pub fn prepare(fds: []c.struct_pollfd) usize {
         c.exit(0);
     }
     while (c.wl_display_prepare_read(display) != 0) _ = c.wl_display_dispatch_pending(display);
+    followsize();
     fds[0] = .{ .fd = c.wl_display_get_fd(display), .events = c.POLLIN, .revents = 0 };
     if (c.wl_display_flush(display) < 0 and flint.errno() == c.EAGAIN) fds[0].events |= c.POLLOUT;
     fds[1] = .{ .fd = repeat_fd, .events = c.POLLIN, .revents = 0 };
@@ -981,6 +990,7 @@ pub fn dispatch(fds: []const c.struct_pollfd) void {
         c.wl_display_cancel_read(display);
     }
     if (c.wl_display_dispatch_pending(display) < 0 or fds[0].revents & (c.POLLHUP | c.POLLERR) != 0) lost();
+    followsize();
 
     if (fds[1].revents & c.POLLIN != 0) {
         var n: u64 = 0;
@@ -1052,6 +1062,7 @@ pub fn start() bool {
     }
     be.defaultsize();
     running = true;
+    reconfigured = false;
     be.resize(want_w, want_h);
     be.run(@This(), ttyfd);
 }

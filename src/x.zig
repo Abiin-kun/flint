@@ -48,7 +48,7 @@ const Xlib = struct {
     XGetSelectionOwner: *const @TypeOf(c.XGetSelectionOwner),
     XGetWMHints: *const @TypeOf(c.XGetWMHints),
     XGetWindowProperty: *const @TypeOf(c.XGetWindowProperty),
-    XInternAtom: *const @TypeOf(c.XInternAtom),
+    XInternAtoms: *const @TypeOf(c.XInternAtoms),
     XLookupString: *const @TypeOf(c.XLookupString),
     XMapWindow: *const @TypeOf(c.XMapWindow),
     XMatchVisualInfo: *const @TypeOf(c.XMatchVisualInfo),
@@ -112,16 +112,36 @@ var xembed: c.Atom = 0;
 var wmdeletewin: c.Atom = 0;
 var netwmname: c.Atom = 0;
 var netwmiconname: c.Atom = 0;
+var netwmicon: c.Atom = 0;
+var netwmpid: c.Atom = 0;
 var clipboard: c.Atom = 0;
 var utf8string: c.Atom = 0;
 var incr: c.Atom = 0;
 var targets: c.Atom = 0;
 
+const atoms = .{
+    .{ &xembed, "_XEMBED" },
+    .{ &wmdeletewin, "WM_DELETE_WINDOW" },
+    .{ &netwmname, "_NET_WM_NAME" },
+    .{ &netwmiconname, "_NET_WM_ICON_NAME" },
+    .{ &netwmicon, "_NET_WM_ICON" },
+    .{ &netwmpid, "_NET_WM_PID" },
+    .{ &clipboard, "CLIPBOARD" },
+    .{ &utf8string, "UTF8_STRING" },
+    .{ &incr, "INCR" },
+    .{ &targets, "TARGETS" },
+};
+
 const XEMBED_FOCUS_IN = 4;
 const XEMBED_FOCUS_OUT = 5;
 
-fn atom(name: [*:0]const u8) c.Atom {
-    return X.XInternAtom(dpy, name, 0);
+// Asks for all atoms at once, so that the server only has to answer once.
+fn getatoms() void {
+    var names: [atoms.len][*c]u8 = undefined;
+    var values: [atoms.len]c.Atom = undefined;
+    inline for (atoms, 0..) |a, i| names[i] = @constCast(a[1]);
+    _ = X.XInternAtoms(dpy, &names, names.len, 0, &values);
+    inline for (atoms, 0..) |a, i| a[0].* = values[i];
 }
 
 // Drawing.
@@ -262,9 +282,18 @@ fn unmap(_: *c.XEvent) void {
     win.mode &= ~be.MODE_VISIBLE;
 }
 
+// The size of the window according to the events so far. Dragging an edge gives
+// many sizes, and only the last one that has arrived matters.
+var newsize: ?[2]i32 = null;
+
 fn configure(e: *c.XEvent) void {
-    if (e.xconfigure.width != win.w or e.xconfigure.height != win.h)
-        be.resize(e.xconfigure.width, e.xconfigure.height);
+    newsize = .{ e.xconfigure.width, e.xconfigure.height };
+}
+
+fn followsize() void {
+    const s = newsize orelse return;
+    newsize = null;
+    if (s[0] != win.w or s[1] != win.h) be.resize(s[0], s[1]);
 }
 
 // Fonts: what the X resources say about them, like Xft.
@@ -626,7 +655,7 @@ fn seticon() void {
     prop[0] = img.w;
     prop[1] = img.h;
     for (prop[2 .. count + 2], img.px[0..count]) |*out, v| out.* = v;
-    _ = X.XChangeProperty(dpy, window, atom("_NET_WM_ICON"), c.XA_CARDINAL, 32, c.PropModeReplace, @ptrCast(prop), @intCast(count + 2));
+    _ = X.XChangeProperty(dpy, window, netwmicon, c.XA_CARDINAL, 32, c.PropModeReplace, @ptrCast(prop), @intCast(count + 2));
 }
 
 fn seturgency(add: bool) void {
@@ -706,6 +735,7 @@ fn drain() void {
         if (!ximtried and e.type == c.KeyPress) openim();
         if (X.XFilterEvent(&e, c.None) == 0) handle(&e);
     }
+    followsize();
 }
 
 fn makewindow() void {
@@ -774,17 +804,10 @@ pub fn start() void {
     _ = X.XRecolorCursor(dpy, cursor, &fg, &bg);
     setpointer(true);
 
-    xembed = atom("_XEMBED");
-    wmdeletewin = atom("WM_DELETE_WINDOW");
-    netwmname = atom("_NET_WM_NAME");
-    netwmiconname = atom("_NET_WM_ICON_NAME");
-    clipboard = atom("CLIPBOARD");
-    utf8string = atom("UTF8_STRING");
-    incr = atom("INCR");
-    targets = atom("TARGETS");
+    getatoms();
     _ = X.XSetWMProtocols(dpy, window, &wmdeletewin, 1);
     const pid: c_long = c.getpid();
-    _ = X.XChangeProperty(dpy, window, atom("_NET_WM_PID"), c.XA_CARDINAL, 32, c.PropModeReplace, @ptrCast(&pid), 1);
+    _ = X.XChangeProperty(dpy, window, netwmpid, c.XA_CARDINAL, 32, c.PropModeReplace, @ptrCast(&pid), 1);
     be.xsettitle(null);
     be.resize(0, 0);
     _ = X.XMapWindow(dpy, window);
