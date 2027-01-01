@@ -54,9 +54,9 @@ git clone https://github.com/Abiin-kun/flint && cd flint
 ./install.sh
 ```
 
-Or by hand, with **Zig 0.17** and the development packages for x11, xrender, xft,
-fontconfig, freetype2, harfbuzz, gd and zlib, plus wayland-client, wayland-cursor,
-wayland-protocols, xkbcommon and cairo for the Wayland backend:
+Or by hand, with **Zig 0.17** and the development packages for x11, xext, xrender,
+fontconfig, freetype2, harfbuzz, libpng and zlib, plus wayland-client, wayland-cursor,
+wayland-protocols and xkbcommon for the Wayland backend:
 
 ```sh
 make && sudo make install                       # or

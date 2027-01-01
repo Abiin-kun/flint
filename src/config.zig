@@ -29,8 +29,8 @@ pub var tripleclicktimeout: u32 = 600;
 
 pub var allowaltscreen = true;
 
-pub var minlatency: f64 = 8;
-pub var maxlatency: f64 = 33;
+pub var minlatency: f64 = 2;
+pub var maxlatency: f64 = 16;
 
 pub var blinktimeout: u32 = 800;
 

@@ -22,7 +22,6 @@ pub const ATTR_WRAP: u16 = 1 << 8;
 pub const ATTR_WIDE: u16 = 1 << 9;
 pub const ATTR_WDUMMY: u16 = 1 << 10;
 pub const ATTR_BOXDRAW: u16 = 1 << 11;
-pub const ATTR_LIGA: u16 = 1 << 12;
 pub const ATTR_BOLD_FAINT: u16 = ATTR_BOLD | ATTR_FAINT;
 
 pub const DRAW_BG: i32 = 1 << 0;
@@ -50,6 +49,13 @@ pub const Glyph = extern struct {
 comptime {
     // ext lives in what used to be padding; cells must not grow.
     std.debug.assert(@sizeOf(Glyph) == 16);
+}
+
+/// A cell as the vector { u, mode | ext << 16, fg, bg }.
+pub const CellVec = @Vector(4, u32);
+
+pub inline fn cellvec(g: *const Glyph) CellVec {
+    return @as(*align(4) const CellVec, @ptrCast(g)).*;
 }
 
 // Extra codepoints of cells holding more than one: combining marks, emoji
@@ -126,7 +132,7 @@ fn clusteradd(x_: i32, y: i32, r: Rune) void {
     const id = clusterintern(buf[0 .. cur.len + 1]);
     if (id == 0) return;
     g.ext = id;
-    term.dirty[idx(y)] = true;
+    touch(term.line[idx(y)], idx(x_) + 1);
 }
 
 // Whether a cell is drawn as an emoji, in a colour font: regional
@@ -151,6 +157,49 @@ pub fn glyphutf8(g: Glyph, out: [*]u8) usize {
 
 pub const Line = [*]Glyph;
 
+/// Bookkeeping of a line, stored in the cell right before its first one so
+/// that it moves along with the line when the screen scrolls.
+pub const LineInfo = extern struct {
+    /// Every cell from here on is blank with the default colors.
+    used: u32,
+    /// Row of the window its pixels were last drawn at, see draw().
+    shown: i32,
+    /// The pixels no longer match the cells.
+    dirty: bool,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(LineInfo) <= @sizeOf(Glyph));
+}
+
+pub inline fn lineinfo(l: Line) *LineInfo {
+    return @ptrCast(@alignCast(l - 1));
+}
+
+// Notes that cells of l before end were written.
+inline fn touch(l: Line, end: usize) void {
+    const li = lineinfo(l);
+    li.dirty = true;
+    if (end > li.used) li.used = @intCast(end);
+}
+
+pub inline fn blankcell() Glyph {
+    return .{ .u = ' ', .fg = config.defaultfg, .bg = config.defaultbg };
+}
+
+// Allocates a blank line, or widens l from oldcols.
+pub fn linealloc(l: ?Line, oldcols: usize, cols: usize) Line {
+    const p = xrealloc(Glyph, if (l) |o| o - 1 else null, cols + 1) + 1;
+    if (l == null) lineinfo(p).* = .{ .used = 0, .shown = -1, .dirty = true };
+    const from = if (l == null) 0 else oldcols;
+    if (cols > from) @memset(p[from..cols], blankcell());
+    return p;
+}
+
+pub fn linefree(l: Line) void {
+    c.free(@ptrCast(l - 1));
+}
+
 pub const Arg = union {
     i: i32,
     ui: u32,
@@ -171,6 +220,10 @@ pub inline fn between(v: anytype, a: anytype, b: anytype) bool {
     return a <= v and v <= b;
 }
 
+inline fn samecolors(a: Glyph, b: Glyph) bool {
+    return a.fg == b.fg and a.bg == b.bg;
+}
+
 pub inline fn limit(v: anytype, a: @TypeOf(v), b: @TypeOf(v)) @TypeOf(v) {
     return if (v < a) a else if (v > b) b else v;
 }
@@ -180,8 +233,7 @@ pub inline fn divceil(n: i32, dd: i32) i32 {
 }
 
 pub fn attrcmp(a: Glyph, b: Glyph) bool {
-    const m: u16 = ~(ATTR_WRAP | ATTR_LIGA);
-    return (a.mode & m) != (b.mode & m) or a.fg != b.fg or a.bg != b.bg;
+    return ((a.mode ^ b.mode) & ~ATTR_WRAP) != 0 or a.fg != b.fg or a.bg != b.bg;
 }
 
 pub fn timediff(t1: c.struct_timespec, t2: c.struct_timespec) f64 {
@@ -239,12 +291,14 @@ inline fn idx(i: i32) usize {
 const UTF_INVALID: Rune = 0xFFFD;
 pub const UTF_SIZ = 4;
 const ESC_BUF_SIZ = 128 * UTF_SIZ;
-const ESC_ARG_SIZ = 16;
+const ESC_ARG_SIZ = 32;
+// No parameter means anything beyond this; it keeps the arithmetic on them safe.
+const ESC_ARG_MAX = 99999;
 const STR_BUF_SIZ = ESC_BUF_SIZ;
 // OSC 52 clipboard payloads and OSC 8 links can be far larger than
 // STR_BUF_SIZ; the buffer grows on demand up to this cap.
 const STR_BUF_MAX = 16 << 20;
-const STR_ARG_SIZ = ESC_ARG_SIZ;
+const STR_ARG_SIZ = 16;
 pub const HISTSIZE = 2000;
 
 const ISO14755CMD = "dmenu -w \"$WINDOWID\" -p codepoint: </dev/null";
@@ -292,7 +346,7 @@ const Selection = struct {
     snap: i32 = 0,
     nb: Point = .{},
     ne: Point = .{},
-    ob: Point = .{},
+    ob: Point = .{ .x = -1 },
     oe: Point = .{},
     alt: bool = false,
 };
@@ -303,13 +357,13 @@ const Term = struct {
     maxcol: i32 = 0,
     line: [*]Line = undefined,
     alt: [*]Line = undefined,
-    hist: [HISTSIZE]Line = undefined,
-    histi: i32 = 0,
+    /// Where the memory of line and alt starts. There is more of it than
+    /// there are rows, so that scrolling can move the start along instead of
+    /// moving every line.
+    linebase: [*]Line = undefined,
+    altbase: [*]Line = undefined,
     scr: i32 = 0,
-    dirty: [*]bool = undefined,
     c: TCursor = .{},
-    ocx: i32 = 0,
-    ocy: i32 = 0,
     top: i32 = 0,
     bot: i32 = 0,
     mode: u32 = 0,
@@ -358,9 +412,13 @@ const KittyKeys = struct {
 const CSIEscape = struct {
     buf: [ESC_BUF_SIZ]u8 = undefined,
     len: usize = 0,
+    /// The sequence after "ESC [", in buf or still in the input.
+    raw: []const u8 = &.{},
     priv: bool = false,
     arg: [ESC_ARG_SIZ]c_int = @splat(0),
     narg: usize = 0,
+    /// Bit i is set when arg[i] came after a colon: a subparameter.
+    sub: u32 = 0,
     mode: [2]u8 = .{ 0, 0 },
 };
 
@@ -372,13 +430,16 @@ const STREscape = struct {
     narg: usize = 0,
 };
 
-var term: Term = .{};
+pub var term: Term = .{};
+var hist: @import("history.zig").History(HISTSIZE) = .{};
 var sel: Selection = .{};
 var csiescseq: CSIEscape = .{};
 var strescseq: STREscape = .{};
 var iofd: c_int = 1;
 var cmdfd: c_int = 0;
 var pid: c.pid_t = 0;
+// -o was given: print everything from the start
+var printfrom = false;
 
 const utfbyte = [UTF_SIZ + 1]u8{ 0x80, 0, 0xC0, 0xE0, 0xF0 };
 const utfmask = [UTF_SIZ + 1]u8{ 0xC0, 0x80, 0xE0, 0xF0, 0xF8 };
@@ -414,15 +475,13 @@ inline fn isprint(ch: u8) bool {
 }
 
 fn tline(y: i32) Line {
-    if (y < term.scr)
-        return term.hist[idx(@mod(y + term.histi - term.scr + HISTSIZE + 1, HISTSIZE))];
+    if (y < term.scr) return hist.line(hist.len() - term.scr + y);
     return term.line[idx(y - term.scr)];
 }
 
-fn tlineHist(y: i32) Line {
-    if (y <= HISTSIZE - term.row + 2 and y < HISTSIZE)
-        return term.hist[idx(y)];
-    return term.line[idx(limit(y - HISTSIZE + term.row - 3, 0, term.row - 1))];
+// Lines that can be scrolled back to; the alternate screen has none.
+fn histlen() i32 {
+    return if (isSet(MODE_ALTSCREEN)) 0 else hist.len();
 }
 
 fn xwrite(fd: c_int, s: []const u8) isize {
@@ -544,17 +603,12 @@ pub fn selinit() void {
 }
 
 fn tlinelen(y: i32) i32 {
-    var i = term.col;
-    const l = tline(y);
-    if ((l[idx(i - 1)].mode & ATTR_WRAP) != 0) return i;
-    while (i > 0 and l[idx(i - 1)].u == ' ') i -= 1;
-    return i;
+    return linelength(tline(y));
 }
 
-fn tlinehistlen(y: i32) i32 {
-    var i = term.col;
-    const l = tlineHist(y);
-    if ((l[idx(i - 1)].mode & ATTR_WRAP) != 0) return i;
+fn linelength(l: Line) i32 {
+    if ((l[idx(term.col - 1)].mode & ATTR_WRAP) != 0) return term.col;
+    var i: i32 = @min(term.col, @as(i32, @intCast(lineinfo(l).used)));
     while (i > 0 and l[idx(i - 1)].u == ' ') i -= 1;
     return i;
 }
@@ -617,6 +671,16 @@ fn selnormalize() void {
     const i = tlinelen(sel.nb.y);
     if (i < sel.nb.x) sel.nb.x = i;
     if (tlinelen(sel.ne.y) <= sel.ne.x) sel.ne.x = term.col - 1;
+}
+
+/// The first and last selected column of row y of the window, if any.
+pub fn selectedcols(y: i32) ?[2]usize {
+    if (sel.ob.x == -1 or sel.mode == SEL_EMPTY or sel.alt != isSet(MODE_ALTSCREEN)) return null;
+    if (!between(y, sel.nb.y, sel.ne.y)) return null;
+    const rect = sel.type == SEL_RECTANGULAR;
+    const from = if (rect or y == sel.nb.y) sel.nb.x else 0;
+    const to = if (rect or y == sel.ne.y) sel.ne.x else term.col - 1;
+    return if (from > to or to < 0) null else .{ idx(@max(from, 0)), idx(to) };
 }
 
 pub fn selected(px: i32, py: i32) bool {
@@ -780,25 +844,60 @@ fn execsh(cmd: [*:0]const u8, args: ?[*:null]?[*:0]u8) noreturn {
     _ = c.setenv("HOME", pw.*.pw_dir, 1);
     _ = c.setenv("TERM", config.termname, 1);
 
-    _ = setSignal(c.SIGCHLD, c.SIG_DFL);
-    _ = setSignal(c.SIGHUP, c.SIG_DFL);
-    _ = setSignal(c.SIGINT, c.SIG_DFL);
-    _ = setSignal(c.SIGQUIT, c.SIG_DFL);
-    _ = setSignal(c.SIGTERM, c.SIG_DFL);
-    _ = setSignal(c.SIGALRM, c.SIG_DFL);
+    childsignals();
 
     _ = c.execvp(prog, @ptrCast(@constCast(argv)));
     c._exit(1);
 }
 
+/// Signals only write a byte here; the event loop, which polls wakefd, acts
+/// on them. Nothing but that is safe to do in a handler.
+pub var wakefd: c_int = -1;
+var wakewfd: c_int = -1;
+var childpending = false;
+
+pub fn wakeup() void {
+    const e = errno();
+    _ = c.write(wakewfd, "", 1);
+    c.__errno_location().* = e;
+}
+
+pub fn wakeinit() void {
+    var fds: [2]c_int = undefined;
+    if (c.pipe(&fds) != 0) die("pipe failed: {s}\n", .{strerr()});
+    for (fds) |fd| {
+        _ = c.fcntl(fd, c.F_SETFD, c.FD_CLOEXEC);
+        _ = c.fcntl(fd, c.F_SETFL, c.O_NONBLOCK);
+    }
+    wakefd = fds[0];
+    wakewfd = fds[1];
+}
+
+/// Empties wakefd and deals with children that exited.
+pub fn wakehandle() void {
+    var buf: [64]u8 = undefined;
+    while (c.read(wakefd, &buf, buf.len) > 0) {}
+    if (@atomicRmw(bool, &childpending, .Xchg, false, .seq_cst)) reap();
+}
+
 fn sigchld(_: c_int) callconv(.c) void {
+    @atomicStore(bool, &childpending, true, .seq_cst);
+    wakeup();
+}
+
+// Collects every child that exited, and exits itself if one was the shell.
+fn reap() void {
     var stat: c_int = 0;
-    const p = c.waitpid(pid, &stat, c.WNOHANG);
-    if (p < 0)
-        die("waiting for pid {d} failed: {s}\n", .{ pid, strerr() });
+    while (true) {
+        const p = c.waitpid(-1, &stat, c.WNOHANG);
+        if (p <= 0) return;
+        if (p == pid) childexited(stat);
+    }
+}
 
-    if (pid != p) return;
-
+fn childexited(stat: c_int) noreturn {
+    // What it printed last still goes to the -o file.
+    while (ttyreadonce()) {}
     const termsig = stat & 0x7f;
     const exitstatus = (stat >> 8) & 0xff;
     if (termsig == 0 and exitstatus != 0)
@@ -806,6 +905,12 @@ fn sigchld(_: c_int) callconv(.c) void {
     else if (termsig != 0 and termsig != 0x7f)
         die("child terminated due to signal {d}\n", .{termsig});
     c.exit(0);
+}
+
+/// Undoes in a child what would be inherited through exec.
+pub fn childsignals() void {
+    for ([_]c_int{ c.SIGCHLD, c.SIGHUP, c.SIGINT, c.SIGQUIT, c.SIGTERM, c.SIGALRM, c.SIGPIPE, c.SIGUSR1 }) |sig|
+        _ = setSignal(sig, c.SIG_DFL);
 }
 
 fn stty(args: ?[*:null]?[*:0]u8) void {
@@ -831,9 +936,14 @@ fn stty(args: ?[*:null]?[*:0]u8) void {
     if (c.system(&cmd) != 0) c.perror("Couldn't call stty");
 }
 
+/// Starts the shell. The window does not need to exist yet: the size of the
+/// terminal is corrected with ttyresize() once it is known.
 pub fn ttynew(line: ?[*:0]const u8, cmd: [*:0]const u8, out: ?[*:0]const u8, args: ?[*:null]?[*:0]u8) c_int {
+    // The other backend got here before it gave up.
+    if (cmdfd != 0) return cmdfd;
+
     if (out) |o| {
-        term.mode |= MODE_PRINT;
+        printfrom = true;
         iofd = if (c.strcmp(o, "-") == 0) 1 else c.open(o, c.O_WRONLY | c.O_CREAT, @as(c_uint, 0o666));
         if (iofd < 0)
             std.debug.print("Error opening {s}:{s}\n", .{ std.mem.span(o), strerr() });
@@ -845,14 +955,17 @@ pub fn ttynew(line: ?[*:0]const u8, cmd: [*:0]const u8, out: ?[*:0]const u8, arg
             die("open line '{s}' failed: {s}\n", .{ std.mem.span(l), strerr() });
         _ = c.dup2(cmdfd, 0);
         stty(args);
+        _ = c.fcntl(cmdfd, c.F_SETFL, c.fcntl(cmdfd, c.F_GETFL) | c.O_NONBLOCK);
         return cmdfd;
     }
 
     var m: c_int = 0;
     var s: c_int = 0;
-    if (c.openpty(&m, &s, null, null, null) < 0)
+    var size = c.struct_winsize{ .ws_row = @intCast(config.rows), .ws_col = @intCast(config.cols) };
+    if (c.openpty(&m, &s, null, null, &size) < 0)
         die("openpty failed: {s}\n", .{strerr()});
 
+    _ = setSignal(c.SIGCHLD, &sigchld);
     pid = c.fork();
     switch (pid) {
         -1 => die("fork failed: {s}\n", .{strerr()}),
@@ -871,31 +984,72 @@ pub fn ttynew(line: ?[*:0]const u8, cmd: [*:0]const u8, out: ?[*:0]const u8, arg
         else => {
             _ = c.close(s);
             cmdfd = m;
-            _ = setSignal(c.SIGCHLD, &sigchld);
+            _ = c.fcntl(m, c.F_SETFD, c.FD_CLOEXEC);
+            _ = c.fcntl(m, c.F_SETFL, c.O_NONBLOCK);
         },
     }
     return cmdfd;
 }
 
-var ttybuf: [c.BUFSIZ]u8 = undefined;
+var ttybuf: [64 << 10]u8 = undefined;
 var ttybuflen: usize = 0;
+// Most to read before looking at other events again.
+const TTY_BURST = 512 << 10;
 
-pub fn ttyread() usize {
+// Reads and interprets one chunk; false if there is nothing to read.
+fn ttyreadonce() bool {
     const ret = c.read(cmdfd, ttybuf[ttybuflen..].ptr, ttybuf.len - ttybuflen);
-    if (ret < 0) die("couldn't read from shell: {s}\n", .{strerr()});
+    if (ret < 0) {
+        return switch (errno()) {
+            c.EINTR => true,
+            c.EAGAIN => false,
+            // The other end is closed: the shell is gone or about to be.
+            c.EIO => {
+                ttyeof = true;
+                return false;
+            },
+            else => die("couldn't read from shell: {s}\n", .{strerr()}),
+        };
+    }
+    if (ret == 0) {
+        ttyeof = true;
+        return false;
+    }
     ttybuflen += @intCast(ret);
+    ttyreadlen = @intCast(ret);
 
     const written = twrite(ttybuf[0..ttybuflen], false);
     ttybuflen -= written;
     if (ttybuflen > 0)
         std.mem.copyForwards(u8, ttybuf[0..ttybuflen], ttybuf[written .. written + ttybuflen]);
-
-    return @intCast(ret);
+    return true;
 }
 
+var ttyeof = false;
+var ttyreadlen: usize = 0;
+
+/// Interprets the output that is waiting.
+pub fn ttyread() void {
+    var total: usize = 0;
+    while (total < TTY_BURST and ttyreadonce()) {
+        total += ttyreadlen;
+        // A short read took everything; do not ask again just to hear so.
+        if (ttyreadlen < 1024) return;
+    }
+    if (!ttyeof) return;
+
+    if (pid == 0) die("tty was hung up\n", .{});
+    var stat: c_int = 0;
+    while (c.waitpid(pid, &stat, 0) < 0) {
+        if (errno() != c.EINTR) c.exit(0);
+    }
+    childexited(stat);
+}
+
+/// Sends s to the program. may_echo is set for what the user typed, unlike
+/// replies to the program itself, which also leave the scrollback alone.
 pub fn ttywrite(s: []const u8, may_echo: bool) void {
-    const arg = Arg{ .i = term.scr };
-    kscrolldown(&arg);
+    if (may_echo) kscrolldown(&.{ .i = term.scr });
 
     if (may_echo and isSet(MODE_ECHO)) _ = twrite(s, true);
 
@@ -919,51 +1073,63 @@ pub fn ttywrite(s: []const u8, may_echo: bool) void {
     }
 }
 
-pub fn fdZero(set: *c.fd_set) void {
-    set.* = std.mem.zeroes(c.fd_set);
+// What the program has not taken yet. Waiting for it here instead would hang
+// flint, or deadlock with a program that is itself blocked on printing.
+var outq: []u8 = &.{};
+var outoff: usize = 0;
+var outlen: usize = 0;
+
+/// Whether ttyflush() has something to do once the tty can be written to.
+pub fn ttypending() bool {
+    return outlen > 0;
 }
 
-pub fn fdSet(fd: c_int, set: *c.fd_set) void {
-    const bits: [*]usize = @ptrCast(&set.fds_bits);
-    const n = @bitSizeOf(usize);
-    bits[idx(@divTrunc(fd, n))] |= @as(usize, 1) << @intCast(@mod(fd, n));
-}
-
-pub fn fdIsSet(fd: c_int, set: *const c.fd_set) bool {
-    const bits: [*]const usize = @ptrCast(&set.fds_bits);
-    const n = @bitSizeOf(usize);
-    return (bits[idx(@divTrunc(fd, n))] & (@as(usize, 1) << @intCast(@mod(fd, n)))) != 0;
-}
-
-fn ttywriteraw(s: []const u8) void {
-    var wfd: c.fd_set = undefined;
-    var rfd: c.fd_set = undefined;
-    var lim: usize = 256;
-    var rest = s;
-
-    while (rest.len > 0) {
-        fdZero(&wfd);
-        fdZero(&rfd);
-        fdSet(cmdfd, &wfd);
-        fdSet(cmdfd, &rfd);
-
-        if (c.pselect(cmdfd + 1, &rfd, &wfd, null, null, null) < 0) {
-            if (errno() == c.EINTR) continue;
-            die("select failed: {s}\n", .{strerr()});
-        }
-        if (fdIsSet(cmdfd, &wfd)) {
-            const r = c.write(cmdfd, rest.ptr, @min(rest.len, lim));
-            if (r < 0) die("write error on tty: {s}\n", .{strerr()});
-            const ru: usize = @intCast(r);
-            if (ru < rest.len) {
-                if (rest.len < lim) lim = ttyread();
-                rest = rest[ru..];
-            } else {
-                break;
+// Writes what fits now, returns how much that was.
+fn ttywritesome(s: []const u8) usize {
+    var n: usize = 0;
+    while (n < s.len) {
+        const r = c.write(cmdfd, s.ptr + n, s.len - n);
+        if (r < 0) {
+            switch (errno()) {
+                c.EINTR => continue,
+                // EIO: nobody is left to read it, ttyread() will notice.
+                c.EAGAIN, c.EIO => break,
+                else => die("write error on tty: {s}\n", .{strerr()}),
             }
         }
-        if (fdIsSet(cmdfd, &rfd)) lim = ttyread();
+        n += @intCast(r);
     }
+    return n;
+}
+
+pub fn ttyflush() void {
+    const n = ttywritesome(outq[outoff .. outoff + outlen]);
+    outoff += n;
+    outlen -= n;
+    if (outlen > 0) return;
+    outoff = 0;
+    if (outq.len > 64 << 10) {
+        c.free(outq.ptr);
+        outq = &.{};
+    }
+}
+
+fn ttywriteraw(s_in: []const u8) void {
+    var s = s_in;
+    if (outlen == 0) s = s[ttywritesome(s)..];
+    if (s.len == 0) return;
+
+    if (outoff + outlen + s.len > outq.len) {
+        std.mem.copyForwards(u8, outq[0..outlen], outq[outoff .. outoff + outlen]);
+        outoff = 0;
+        if (outlen + s.len > outq.len) {
+            const old: ?[*]u8 = if (outq.len == 0) null else outq.ptr;
+            const cap = @max(outq.len * 2, outlen + s.len, 4096);
+            outq = xrealloc(u8, old, cap)[0..cap];
+        }
+    }
+    @memcpy(outq[outoff + outlen ..][0..s.len], s);
+    outlen += s.len;
 }
 
 pub fn ttyresize(tw: i32, th: i32) void {
@@ -977,40 +1143,46 @@ pub fn ttyresize(tw: i32, th: i32) void {
         std.debug.print("Couldn't set window size: {s}\n", .{strerr()});
 }
 
+/// Tells the shell that the window was closed.
 pub fn ttyhangup() void {
     _ = setSignal(c.SIGCHLD, c.SIG_IGN);
-    _ = c.kill(pid, c.SIGHUP);
-    die("tty was hung up\n", .{});
+    if (pid > 0) _ = c.kill(pid, c.SIGHUP);
 }
 
-pub fn tattrset(attr: u16) bool {
-    var i: i32 = 0;
-    while (i < term.row - 1) : (i += 1) {
-        var j: i32 = 0;
-        while (j < term.col - 1) : (j += 1) {
-            if ((term.line[idx(i)][idx(j)].mode & attr) != 0) return true;
-        }
+// Set once SGR 5 is seen, so that screens without it are not searched.
+var blinkseen = false;
+
+fn linehasattr(l: Line, attr: u16) bool {
+    for (l[0..@min(idx(term.col), lineinfo(l).used)]) |g| {
+        if ((g.mode & attr) != 0) return true;
     }
     return false;
 }
 
+/// Whether anything on the screen blinks.
+pub fn tblinks() bool {
+    if (!blinkseen) return false;
+    for (term.line[0..idx(term.row)]) |l| {
+        if (linehasattr(l, ATTR_BLINK)) return true;
+    }
+    return false;
+}
+
+// Marks the lines shown in rows top to bot for redrawing. The mark is on the
+// line, not the row: it still holds after the line scrolls elsewhere.
 fn tsetdirt(top_in: i32, bot_in: i32) void {
+    if (term.row == 0) return;
     const top = limit(top_in, 0, term.row - 1);
     const bot = limit(bot_in, 0, term.row - 1);
     var i = top;
-    while (i <= bot) : (i += 1) term.dirty[idx(i)] = true;
+    while (i <= bot) : (i += 1) lineinfo(tline(i)).dirty = true;
 }
 
-pub fn tsetdirtattr(attr: u16) void {
-    var i: i32 = 0;
-    while (i < term.row - 1) : (i += 1) {
-        var j: i32 = 0;
-        while (j < term.col - 1) : (j += 1) {
-            if ((term.line[idx(i)][idx(j)].mode & attr) != 0) {
-                tsetdirt(i, i);
-                break;
-            }
-        }
+/// Marks the lines with blinking cells for redrawing.
+pub fn tblinkdirt() void {
+    if (!blinkseen) return;
+    for (term.line[0..idx(term.row)]) |l| {
+        if (linehasattr(l, ATTR_BLINK)) lineinfo(l).dirty = true;
     }
 }
 
@@ -1031,6 +1203,7 @@ fn tcursor(mode: i32) void {
 }
 
 fn treset() void {
+    kscrolldown(&.{ .i = term.scr });
     deleteallimages();
     term.c = .{
         .attr = .{ .mode = ATTR_NULL, .fg = config.defaultfg, .bg = config.defaultbg },
@@ -1050,6 +1223,7 @@ fn treset() void {
     @memset(&term.trantbl, CS_USA);
     term.charset = 0;
     term.kittykeys = .{ .{}, .{} };
+    blinkseen = false;
 
     for (0..2) |_| {
         tmoveto(0, 0);
@@ -1064,6 +1238,7 @@ pub fn tnew(col: i32, row: i32) void {
     _ = c.clock_gettime(c.CLOCK_MONOTONIC, &term.last_ximspot_update);
     tresize(col, row);
     treset();
+    if (printfrom) term.mode |= MODE_PRINT;
 }
 
 fn kittykeys() *KittyKeys {
@@ -1077,16 +1252,16 @@ pub fn kittykeyflags() u8 {
 
 /// CSI > flags u, CSI < count u and CSI = flags ; mode u
 fn kittykeyscsi() bool {
-    const e = &csiescseq;
-    if (e.len < 2 or e.buf[e.len - 1] != 'u') return false;
+    const raw = csiescseq.raw;
+    if (raw.len < 2 or raw[raw.len - 1] != 'u') return false;
     var args = [_]?u32{ null, null };
-    var it = std.mem.splitScalar(u8, e.buf[1 .. e.len - 1], ';');
+    var it = std.mem.splitScalar(u8, raw[1 .. raw.len - 1], ';');
     var i: usize = 0;
     while (it.next()) |s| : (i += 1) {
         if (i == args.len) return false;
         if (s.len > 0) args[i] = std.fmt.parseUnsigned(u32, s, 10) catch return false;
     }
-    switch (e.buf[0]) {
+    switch (raw[0]) {
         '>' => kittykeys().push(args[0] orelse 0),
         '<' => kittykeys().pop(@max(args[0] orelse 1, 1)),
         '=' => return kittykeys().set(args[0] orelse 0, args[1] orelse 1),
@@ -1100,9 +1275,8 @@ pub fn tisaltscr() bool {
 }
 
 fn tswapscreen() void {
-    const tmp = term.line;
-    term.line = term.alt;
-    term.alt = tmp;
+    std.mem.swap([*]Line, &term.line, &term.alt);
+    std.mem.swap([*]Line, &term.linebase, &term.altbase);
     term.mode ^= MODE_ALTSCREEN;
     tfulldirt();
 }
@@ -1112,8 +1286,10 @@ pub fn newterm(_: *const Arg) void {
         -1 => die("fork failed: {s}\n", .{strerr()}),
         0 => {
             if (getcwd_by_pid(pid)) |cwd| _ = c.chdir(cwd);
+            childsignals();
             const argv = [_:null]?[*:0]const u8{"flint"};
             _ = c.execvp("flint", @ptrCast(@constCast(&argv)));
+            c._exit(1);
         },
         else => {},
     }
@@ -1132,8 +1308,7 @@ pub fn kscrolldown(a: *const Arg) void {
 
     if (term.scr > 0) {
         term.scr -= n;
-        selscroll(0, -n);
-        tfulldirt();
+        selshift(-n);
     }
     smoothreset();
 }
@@ -1141,11 +1316,11 @@ pub fn kscrolldown(a: *const Arg) void {
 pub fn kscrollup(a: *const Arg) void {
     var n = a.i;
     if (n < 0) n = term.row + n;
+    n = @min(n, histlen() - term.scr);
 
-    if (term.scr <= HISTSIZE - n) {
+    if (n > 0) {
         term.scr += n;
-        selscroll(0, n);
-        tfulldirt();
+        selshift(n);
     }
     smoothreset();
 }
@@ -1181,10 +1356,7 @@ fn smoothsync() void {
 }
 
 fn smoothreset() void {
-    if (scrollpx != 0) {
-        scrollpx = 0;
-        tfulldirt();
-    }
+    scrollpx = 0;
     smoothsync();
 }
 
@@ -1197,18 +1369,15 @@ fn smoothapply() void {
         px = 0;
     }
     if (lines != term.scr) {
-        selscroll(0, lines - term.scr);
+        const by = lines - term.scr;
         term.scr = lines;
-        tfulldirt();
+        selshift(by);
     }
-    if (px != scrollpx) {
-        scrollpx = px;
-        tfulldirt();
-    }
+    scrollpx = px;
 }
 
 pub fn smoothscroll(dpx: f64, animate: bool) void {
-    const maxpx = @as(f64, HISTSIZE - 1) * cellh();
+    const maxpx = @as(f64, @floatFromInt(histlen())) * cellh();
     smooth_target = std.math.clamp(smooth_target + dpx, 0, maxpx);
     if (!animate) {
         smooth_pos = smooth_target;
@@ -1248,83 +1417,98 @@ pub fn smoothstep() bool {
     return true;
 }
 
-fn swapLines(a: *Line, b: *Line) void {
-    const tmp = a.*;
-    a.* = b.*;
-    b.* = tmp;
+// How many lines there is memory for with so many rows.
+fn linecap(rows: usize) usize {
+    return rows * 4 + 64;
 }
 
-fn tscrolldown(orig: i32, n_in: i32, copyhist: bool) void {
+// Moves the lines of rows orig to bot up by n, or down if n is negative. The
+// ones that fall off come back blank at the other end.
+fn rotatelines(orig: i32, n: i32) void {
+    const k: usize = @abs(n);
+    const rows = idx(term.row);
+    const whole = orig == 0 and term.bot == term.row - 1 and n > 0 and k < rows;
+    if (whole) {
+        if (@intFromPtr(term.line + rows + k) > @intFromPtr(term.linebase + linecap(rows))) {
+            @memcpy(term.linebase[0..rows], term.line[0..rows]);
+            term.line = term.linebase;
+        }
+        @memcpy(term.line[rows .. rows + k], term.line[0..k]);
+        term.line += k;
+    }
+    const ls = term.line[idx(orig)..idx(term.bot + 1)];
+    if (whole or k == ls.len) {
+        // all of them stay where they are
+    } else if (n == 1) {
+        const l = ls[0];
+        @memmove(ls[0 .. ls.len - 1], ls[1..]);
+        ls[ls.len - 1] = l;
+    } else if (n > 0) {
+        std.mem.rotate(Line, ls, k);
+    } else {
+        std.mem.rotate(Line, ls, ls.len - k);
+    }
+    const blanks = if (n > 0) ls[ls.len - k ..] else ls[0..k];
+    for (blanks) |l| clearcells(l, 0, idx(term.maxcol));
+}
+
+fn tscrolldown(orig: i32, n_in: i32) void {
     const n = limit(n_in, 0, term.bot - orig + 1);
-
-    if (copyhist) {
-        term.histi = @mod(term.histi - 1 + HISTSIZE, HISTSIZE);
-        swapLines(&term.hist[idx(term.histi)], &term.line[idx(term.bot)]);
-    }
-
-    tsetdirt(orig, term.bot - n);
-    tclearregion(0, term.bot - n + 1, term.col - 1, term.bot);
-
-    var i = term.bot;
-    while (i >= orig + n) : (i -= 1)
-        swapLines(&term.line[idx(i)], &term.line[idx(i - n)]);
-
-    selscroll(orig, n);
-    scrollimages(orig, n, false);
+    if (n == 0) return;
+    rotatelines(orig, -n);
+    selscroll(orig, n, false, 0);
+    if (nimages > 0) scrollimages(orig, n, false);
 }
 
-fn tscrollup(orig: i32, n_in: i32, copyhist: bool) void {
+// With tohist, lines leaving the top of the main screen go to the scrollback.
+fn tscrollup(orig: i32, n_in: i32, tohist: bool) void {
     const n = limit(n_in, 0, term.bot - orig + 1);
+    if (n == 0) return;
+    const keep = tohist and orig == 0 and !isSet(MODE_ALTSCREEN);
 
-    if (copyhist) {
-        term.histi = @mod(term.histi + 1, HISTSIZE);
-        swapLines(&term.hist[idx(term.histi)], &term.line[idx(orig)]);
+    var scrby: i32 = 0;
+    if (keep) {
+        for (term.line[0..idx(n)]) |l| hist.push(l);
+        // Keep showing the same lines while scrolled back.
+        if (term.scr > 0) {
+            scrby = @min(n, hist.len() - term.scr);
+            term.scr += scrby;
+            smoothsync();
+        }
     }
-
-    if (term.scr > 0 and term.scr < HISTSIZE) {
-        term.scr = @min(term.scr + n, HISTSIZE - 1);
-        smoothsync();
-    }
-
-    tclearregion(0, orig, term.col - 1, orig + n - 1);
-    tsetdirt(orig + n, term.bot);
-
-    var i = orig;
-    while (i <= term.bot - n) : (i += 1)
-        swapLines(&term.line[idx(i)], &term.line[idx(i + n)]);
-
-    selscroll(orig, -n);
-    scrollimages(orig, -n, copyhist);
+    rotatelines(orig, n);
+    selscroll(orig, -n, keep, scrby);
+    if (nimages > 0) scrollimages(orig, -n, keep);
 }
 
-fn selscroll(orig: i32, n: i32) void {
+/// Moves the selection along with what is shown.
+fn selshift(n: i32) void {
     if (sel.ob.x == -1) return;
+    inline for (.{ &sel.ob, &sel.oe, &sel.nb, &sel.ne }) |pt| pt.y += n;
+}
 
-    if (between(sel.ob.y, orig, term.bot) or between(sel.oe.y, orig, term.bot)) {
-        sel.ob.y += n;
-        if (sel.ob.y > term.bot) {
-            selclear();
-            return;
+// Follows lines orig to term.bot moving by n; with tohist, the ones above
+// them too. The view itself scrolled back by scrby at the same time.
+fn selscroll(orig: i32, n: i32, tohist: bool, scrby: i32) void {
+    if (sel.ob.x == -1 or sel.alt != isSet(MODE_ALTSCREEN)) return;
+    const a = sel.nb.y - (term.scr - scrby);
+    const b = sel.ne.y - (term.scr - scrby);
+    const top = if (tohist) -HISTSIZE else orig;
+    if (b < top or a > term.bot) return selshift(scrby);
+    const first = if (tohist) -hist.len() else orig;
+    if (a < top or b > term.bot or a + n < first or b + n > term.bot) return selclear();
+    selshift(n + scrby);
+}
+
+// Drops the selection if it covers any of these cells of the screen.
+fn seloverwrite(x1: i32, y1: i32, x2: i32, y2: i32) void {
+    if (sel.ob.x == -1 or sel.mode == SEL_EMPTY or sel.alt != isSet(MODE_ALTSCREEN)) return;
+    var y = @max(y1 + term.scr, sel.nb.y);
+    while (y <= @min(y2 + term.scr, sel.ne.y)) : (y += 1) {
+        var px = x1;
+        while (px <= x2) : (px += 1) {
+            if (selected(px, y)) return selclear();
         }
-        sel.oe.y += n;
-        if (sel.oe.y < term.top) {
-            selclear();
-            return;
-        }
-        if (sel.type == SEL_RECTANGULAR) {
-            if (sel.ob.y < term.top) sel.ob.y = term.top;
-            if (sel.oe.y > term.bot) sel.oe.y = term.bot;
-        } else {
-            if (sel.ob.y < term.top) {
-                sel.ob.y = term.top;
-                sel.ob.x = 0;
-            }
-            if (sel.oe.y > term.bot) {
-                sel.oe.y = term.bot;
-                sel.oe.x = term.col;
-            }
-        }
-        selnormalize();
     }
 }
 
@@ -1338,27 +1522,69 @@ fn tnewline(first_col: bool) void {
     tmoveto(if (first_col) 0 else term.c.x, y);
 }
 
+// Parses the sequence in s, starting after "ESC [". Returns its length, or 0
+// if it is incomplete or has parts that need csiparse().
+fn csiparsefast(s: []const u8) usize {
+    const e = &csiescseq;
+    var i: usize = 0;
+    e.priv = false;
+    if (s.len > 0 and s[0] == '?') {
+        e.priv = true;
+        i = 1;
+    }
+    e.arg = @splat(0);
+    e.sub = 0;
+    var narg: usize = 0;
+    var v: u32 = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        switch (ch) {
+            '0'...'9' => v = @min(v * 10 + (ch - '0'), ESC_ARG_MAX),
+            ';', ':' => {
+                if (narg == ESC_ARG_SIZ - 1) return 0;
+                e.arg[narg] = @intCast(v);
+                narg += 1;
+                v = 0;
+                if (ch == ':') e.sub |= @as(u32, 1) << @intCast(narg);
+            },
+            0x40...0x7e => {
+                e.arg[narg] = @intCast(v);
+                e.narg = narg + 1;
+                e.mode = .{ ch, 0 };
+                e.raw = s[0 .. i + 1];
+                return i + 1;
+            },
+            else => return 0,
+        }
+    }
+    return 0;
+}
+
 fn csiparse() void {
     const e = &csiescseq;
     var p: usize = 0;
 
+    e.raw = e.buf[0..e.len];
+    e.arg = @splat(0);
+    e.sub = 0;
     e.narg = 0;
+    e.priv = false;
     if (e.buf[0] == '?') {
         e.priv = true;
         p += 1;
     }
-
     e.buf[e.len] = 0;
+
     while (p < e.len) {
-        var np: [*c]u8 = null;
-        var v = c.strtol(@ptrCast(&e.buf[p]), &np, 10);
-        const npi = @intFromPtr(np) - @intFromPtr(&e.buf);
-        if (npi == p) v = 0;
-        if (v == std.math.maxInt(c_long) or v == std.math.minInt(c_long)) v = -1;
-        e.arg[e.narg] = @truncate(v);
-        e.narg += 1;
-        p = npi;
-        if (e.buf[p] != ';' or e.narg == ESC_ARG_SIZ) break;
+        var v: u32 = 0;
+        while (e.buf[p] >= '0' and e.buf[p] <= '9') : (p += 1) v = @min(v * 10 + (e.buf[p] - '0'), ESC_ARG_MAX);
+        // Parameters beyond what fits are read but dropped.
+        if (e.narg < ESC_ARG_SIZ) {
+            e.arg[e.narg] = @intCast(v);
+            e.narg += 1;
+        }
+        if (e.buf[p] != ';' and e.buf[p] != ':') break;
+        if (e.buf[p] == ':' and e.narg < ESC_ARG_SIZ) e.sub |= @as(u32, 1) << @intCast(e.narg);
         p += 1;
     }
     e.mode[0] = e.buf[p];
@@ -1450,6 +1676,28 @@ const vt100_0 = [62]?[]const u8{
     "·",
 };
 
+// Blanks the other half of a wide character before cell xi is overwritten.
+// The right half of a wide character. It looks the same but holds nothing.
+inline fn dummycell(g: Glyph) Glyph {
+    return .{ .mode = g.mode & ~(ATTR_WIDE | ATTR_BOXDRAW | ATTR_WRAP) | ATTR_WDUMMY, .fg = g.fg, .bg = g.bg };
+}
+
+inline fn splitwide(l: Line, xi: usize) void {
+    const mode = l[xi].mode;
+    if ((mode & (ATTR_WIDE | ATTR_WDUMMY)) == 0) return;
+    if ((mode & ATTR_WIDE) != 0) {
+        if (xi + 1 < term.col and (l[xi + 1].mode & ATTR_WDUMMY) != 0) {
+            l[xi + 1].u = ' ';
+            l[xi + 1].ext = 0;
+            l[xi + 1].mode &= ~ATTR_WDUMMY;
+        }
+    } else if (xi > 0 and (l[xi - 1].mode & ATTR_WIDE) != 0) {
+        l[xi - 1].u = ' ';
+        l[xi - 1].ext = 0;
+        l[xi - 1].mode &= ~ATTR_WIDE;
+    }
+}
+
 fn tsetchar(u_in: Rune, attr: *const Glyph, px: i32, py: i32) void {
     var u = u_in;
     if (term.trantbl[idx(term.charset)] == CS_GRAPHIC0 and between(u, 0x41, 0x7e)) {
@@ -1458,79 +1706,86 @@ fn tsetchar(u_in: Rune, attr: *const Glyph, px: i32, py: i32) void {
 
     const l = term.line[idx(py)];
     const xi = idx(px);
-    if ((l[xi].mode & ATTR_WIDE) != 0) {
-        if (px + 1 < term.col) {
-            l[xi + 1].u = ' ';
-            l[xi + 1].ext = 0;
-            l[xi + 1].mode &= ~ATTR_WDUMMY;
+    splitwide(l, xi);
+    touch(l, xi + 1);
+
+    var g = attr.*;
+    g.u = u;
+    g.ext = 0;
+    if (boxdraw.isboxdraw(u)) g.mode |= ATTR_BOXDRAW;
+    l[xi] = g;
+}
+
+// Blanks cells a to b (exclusive) with the current colors.
+fn clearcells(l: Line, a: usize, b: usize) void {
+    const li = lineinfo(l);
+    li.dirty = true;
+    var g = blankcell();
+    if (samecolors(g, term.c.attr)) {
+        // Cells past used are like this already.
+        if (b >= li.used) {
+            if (a >= li.used) return;
+            @memset(l[a..li.used], g);
+            li.used = @intCast(a);
+            return;
         }
-    } else if ((l[xi].mode & ATTR_WDUMMY) != 0 and px > 0) {
-        l[xi - 1].u = ' ';
-        l[xi - 1].ext = 0;
-        l[xi - 1].mode &= ~ATTR_WIDE;
+    } else {
+        g.fg = term.c.attr.fg;
+        g.bg = term.c.attr.bg;
+        li.used = @max(li.used, @as(u32, @intCast(b)));
     }
-
-    term.dirty[idx(py)] = true;
-    l[xi] = attr.*;
-    l[xi].u = u;
-    l[xi].ext = 0;
-
-    if (boxdraw.isboxdraw(u)) l[xi].mode |= ATTR_BOXDRAW;
+    @memset(l[a..b], g);
 }
 
 fn tclearregion(x1_in: i32, y1_in: i32, x2_in: i32, y2_in: i32) void {
-    var x1 = x1_in;
-    var y1 = y1_in;
-    var x2 = x2_in;
-    var y2 = y2_in;
-    if (x1 > x2) std.mem.swap(i32, &x1, &x2);
-    if (y1 > y2) std.mem.swap(i32, &y1, &y2);
+    const x1 = limit(@min(x1_in, x2_in), 0, term.maxcol - 1);
+    const x2 = limit(@max(x1_in, x2_in), 0, term.maxcol - 1);
+    const y1 = limit(@min(y1_in, y2_in), 0, term.row - 1);
+    const y2 = limit(@max(y1_in, y2_in), 0, term.row - 1);
 
-    x1 = limit(x1, 0, term.maxcol - 1);
-    x2 = limit(x2, 0, term.maxcol - 1);
-    y1 = limit(y1, 0, term.row - 1);
-    y2 = limit(y2, 0, term.row - 1);
+    seloverwrite(x1, y1, x2, y2);
 
-    var y = y1;
-    while (y <= y2) : (y += 1) {
-        term.dirty[idx(y)] = true;
-        var px = x1;
-        while (px <= x2) : (px += 1) {
-            const gp = &term.line[idx(y)][idx(px)];
-            if (selected(px, y)) selclear();
-            gp.fg = term.c.attr.fg;
-            gp.bg = term.c.attr.bg;
-            gp.mode = 0;
-            gp.u = ' ';
-            gp.ext = 0;
-        }
+    for (term.line[idx(y1)..idx(y2 + 1)]) |l| {
+        // Do not leave half of a wide character behind.
+        if ((l[idx(x1)].mode & ATTR_WDUMMY) != 0) splitwide(l, idx(x1));
+        if ((l[idx(x2)].mode & ATTR_WIDE) != 0) splitwide(l, idx(x2));
+        clearcells(l, idx(x1), idx(x2 + 1));
     }
 }
 
 fn tdeletechar(n_in: i32) void {
     const n = limit(n_in, 0, term.col - term.c.x);
+    if (n == 0) return;
     const dst = idx(term.c.x);
     const src = idx(term.c.x + n);
     const size = idx(term.col) - src;
     const l = term.line[idx(term.c.y)];
 
-    std.mem.copyForwards(Glyph, l[dst .. dst + size], l[src .. src + size]);
+    seloverwrite(term.c.x, term.c.y, term.col - 1, term.c.y);
+    if ((l[dst].mode & ATTR_WDUMMY) != 0) splitwide(l, dst);
+    if (size > 0 and (l[src].mode & ATTR_WDUMMY) != 0) splitwide(l, src);
+    @memmove(l[dst .. dst + size], l[src .. src + size]);
     tclearregion(term.col - n, term.c.y, term.col - 1, term.c.y);
 }
 
 fn tinsertblank(n_in: i32) void {
     const n = limit(n_in, 0, term.col - term.c.x);
+    if (n == 0) return;
     const dst = idx(term.c.x + n);
     const src = idx(term.c.x);
     const size = idx(term.col) - dst;
     const l = term.line[idx(term.c.y)];
 
-    std.mem.copyBackwards(Glyph, l[dst .. dst + size], l[src .. src + size]);
+    seloverwrite(term.c.x, term.c.y, term.col - 1, term.c.y);
+    if ((l[src].mode & ATTR_WDUMMY) != 0) splitwide(l, src);
+    if (size > 0 and (l[src + size - 1].mode & ATTR_WIDE) != 0) splitwide(l, src + size - 1);
+    @memmove(l[dst .. dst + size], l[src .. src + size]);
+    touch(l, idx(term.col));
     tclearregion(term.c.x, term.c.y, term.c.x + n - 1, term.c.y);
 }
 
 fn tinsertblankline(n: i32) void {
-    if (between(term.c.y, term.top, term.bot)) tscrolldown(term.c.y, n, false);
+    if (between(term.c.y, term.top, term.bot)) tscrolldown(term.c.y, n);
 }
 
 fn tdeleteline(n: i32) void {
@@ -1541,44 +1796,64 @@ fn csiarg(attr: *const [ESC_ARG_SIZ]c_int, i: usize) c_int {
     return if (i < ESC_ARG_SIZ) attr[i] else 0;
 }
 
+// Reads the color after a 38, 48 or 58 at npar: 2;r;g;b or 5;n, or the same
+// with colons, where 2 may be followed by a color space: 2::r:g:b.
 fn tdefcolor(attr: *const [ESC_ARG_SIZ]c_int, npar: *usize, l: usize) i32 {
-    var cidx: i32 = -1;
-    switch (csiarg(attr, npar.* + 1)) {
+    const at = npar.*;
+    const colons = csisub(at + 1);
+    var n: usize = 0;
+    if (colons) {
+        while (at + 1 + n < l and csisub(at + 1 + n)) n += 1;
+        npar.* += n;
+    }
+    switch (csiarg(attr, at + 1)) {
         2 => {
-            if (npar.* + 4 >= l) {
-                std.debug.print("erresc(38): Incorrect number of parameters ({d})\n", .{npar.*});
-            } else {
-                const r = csiarg(attr, npar.* + 2);
-                const g = csiarg(attr, npar.* + 3);
-                const b = csiarg(attr, npar.* + 4);
-                npar.* += 4;
-                if (!between(r, 0, 255) or !between(g, 0, 255) or !between(b, 0, 255))
-                    std.debug.print("erresc: bad rgb color ({d},{d},{d})\n", .{ @as(u32, @bitCast(r)), @as(u32, @bitCast(g)), @as(u32, @bitCast(b)) })
-                else
-                    cidx = @intCast(truecolor(@intCast(r), @intCast(g), @intCast(b)));
+            const p = if (colons and n >= 5) at + 3 else at + 2;
+            if (p + 2 >= l or (colons and n < 4)) {
+                std.debug.print("erresc(38): Incorrect number of parameters ({d})\n", .{at});
+                return -1;
             }
+            if (!colons) npar.* = at + 4;
+            const r = csiarg(attr, p);
+            const g = csiarg(attr, p + 1);
+            const b = csiarg(attr, p + 2);
+            if (r > 255 or g > 255 or b > 255) {
+                std.debug.print("erresc: bad rgb color ({d},{d},{d})\n", .{ r, g, b });
+                return -1;
+            }
+            return @intCast(truecolor(@intCast(r), @intCast(g), @intCast(b)));
         },
         5 => {
-            if (npar.* + 2 >= l) {
-                std.debug.print("erresc(38): Incorrect number of parameters ({d})\n", .{npar.*});
-            } else {
-                npar.* += 2;
-                const v = csiarg(attr, npar.*);
-                if (!between(v, 0, 255))
-                    std.debug.print("erresc: bad fgcolor {d}\n", .{v})
-                else
-                    cidx = v;
+            if (at + 2 >= l or (colons and n < 2)) {
+                std.debug.print("erresc(38): Incorrect number of parameters ({d})\n", .{at});
+                return -1;
             }
+            if (!colons) npar.* = at + 2;
+            const v = csiarg(attr, at + 2);
+            if (v > 255) {
+                std.debug.print("erresc: bad fgcolor {d}\n", .{v});
+                return -1;
+            }
+            return v;
         },
-        else => std.debug.print("erresc(38): gfx attr {d} unknown\n", .{csiarg(attr, npar.*)}),
+        else => {
+            std.debug.print("erresc(38): gfx attr {d} unknown\n", .{csiarg(attr, at)});
+            return -1;
+        },
     }
-    return cidx;
+}
+
+/// Whether parameter i came after a colon.
+inline fn csisub(i: usize) bool {
+    return i < ESC_ARG_SIZ and (csiescseq.sub >> @intCast(i)) & 1 != 0;
 }
 
 fn tsetattr(attr: *const [ESC_ARG_SIZ]c_int, l: usize) void {
     const a = &term.c.attr;
     var i: usize = 0;
     while (i < l) : (i += 1) {
+        // Left over from a parameter that does not use them.
+        if (csisub(i)) continue;
         switch (attr[i]) {
             0 => {
                 a.mode &= ~(ATTR_BOLD | ATTR_FAINT | ATTR_ITALIC | ATTR_UNDERLINE |
@@ -1589,8 +1864,16 @@ fn tsetattr(attr: *const [ESC_ARG_SIZ]c_int, l: usize) void {
             1 => a.mode |= ATTR_BOLD,
             2 => a.mode |= ATTR_FAINT,
             3 => a.mode |= ATTR_ITALIC,
-            4 => a.mode |= ATTR_UNDERLINE,
-            5, 6 => a.mode |= ATTR_BLINK,
+            // 4:0 is no underline, 4:1 to 4:5 are styles of it
+            4 => if (i + 1 < l and csisub(i + 1) and attr[i + 1] == 0) {
+                a.mode &= ~ATTR_UNDERLINE;
+            } else {
+                a.mode |= ATTR_UNDERLINE;
+            },
+            5, 6 => {
+                a.mode |= ATTR_BLINK;
+                blinkseen = true;
+            },
             7 => a.mode |= ATTR_REVERSE,
             8 => a.mode |= ATTR_INVISIBLE,
             9 => a.mode |= ATTR_STRUCK,
@@ -1611,6 +1894,9 @@ fn tsetattr(attr: *const [ESC_ARG_SIZ]c_int, l: usize) void {
                 if (v >= 0) a.bg = @intCast(v);
             },
             49 => a.bg = config.defaultbg,
+            // Underline color, which is not supported: skip its parameters.
+            58 => _ = tdefcolor(attr, &i, l),
+            59 => {},
             else => {
                 const v = attr[i];
                 if (between(v, 30, 37)) {
@@ -1696,6 +1982,7 @@ fn tsetmode(priv: bool, set: bool, args: []const c_int) void {
                         if (!config.allowaltscreen) continue;
                         if (arg == 1049) tcursor(if (set) CURSOR_SAVE else CURSOR_LOAD);
                         const alt = isSet(MODE_ALTSCREEN);
+                        if (set != alt) kscrolldown(&.{ .i = term.scr });
                         if (alt) {
                             tclearregion(0, 0, term.col - 1, term.row - 1);
                             clearimages(0, term.row - 1);
@@ -1806,13 +2093,19 @@ fn csihandleKnown() bool {
                 }
             },
             1 => {
-                if (term.c.y > 1) tclearregion(0, 0, term.col - 1, term.c.y - 1);
+                if (term.c.y > 0) tclearregion(0, 0, term.col - 1, term.c.y - 1);
                 tclearregion(0, term.c.y, term.c.x, term.c.y);
                 clearimages(0, term.c.y - 1);
             },
             2 => {
                 tclearregion(0, 0, term.col - 1, term.row - 1);
                 clearimages(0, term.row - 1);
+            },
+            3 => {
+                kscrolldown(&.{ .i = term.scr });
+                hist.clear();
+                // only the ones above the screen are left there
+                clearscrolledimages();
             },
             else => return false,
         },
@@ -1832,7 +2125,7 @@ fn csihandleKnown() bool {
         },
         'T' => {
             csidefault(0, 1);
-            tscrolldown(term.top, arg[0], false);
+            tscrolldown(term.top, arg[0]);
         },
         'L' => {
             csidefault(0, 1);
@@ -1922,28 +2215,38 @@ fn csihandleKnown() bool {
     return true;
 }
 
-fn dumpchar(ch: u8) void {
-    if (isprint(ch)) {
-        std.debug.print("{c}", .{ch});
-    } else if (ch == '\n') {
-        std.debug.print("(\\n)", .{});
-    } else if (ch == '\r') {
-        std.debug.print("(\\r)", .{});
-    } else if (ch == 0x1b) {
-        std.debug.print("(\\e)", .{});
-    } else {
-        std.debug.print("({x:0>2})", .{ch});
+// Prints an escape sequence to stderr in one write.
+fn dumpseq(intro: []const u8, seq: []const u8, end: []const u8) void {
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    w.writeAll(intro) catch {};
+    for (seq) |ch| {
+        // Leave room for the end.
+        if (w.end + 16 > buf.len) {
+            w.writeAll("...") catch {};
+            break;
+        }
+        (if (isprint(ch))
+            w.writeByte(ch)
+        else if (ch == '\n')
+            w.writeAll("(\\n)")
+        else if (ch == '\r')
+            w.writeAll("(\\r)")
+        else if (ch == 0x1b)
+            w.writeAll("(\\e)")
+        else
+            w.print("({x:0>2})", .{ch})) catch break;
     }
+    w.writeAll(end) catch {};
+    std.debug.print("{s}", .{w.buffered()});
 }
 
 fn csidump() void {
-    std.debug.print("ESC[", .{});
-    for (csiescseq.buf[0..csiescseq.len]) |ch| dumpchar(ch);
-    std.debug.print("\n", .{});
+    dumpseq("ESC[", csiescseq.raw, "\n");
 }
 
 fn csireset() void {
-    csiescseq = .{};
+    csiescseq.len = 0;
 }
 
 fn strhandle() void {
@@ -2026,7 +2329,6 @@ fn strhandle() void {
                         if (par == 104 and narg <= 1) return;
                         std.debug.print("erresc: invalid color j={d}, p={s}\n", .{ j, if (p) |pp| std.mem.span(pp) else "(null)" });
                     } else {
-                        if (j == config.defaultbg) x.xclearwin();
                         redraw();
                     }
                     return;
@@ -2080,15 +2382,9 @@ fn strparse() void {
 }
 
 fn strdump() void {
-    std.debug.print("ESC{c}", .{strescseq.type});
-    for (strescseq.buf[0..strescseq.len]) |ch| {
-        if (ch == 0) {
-            std.debug.print("\n", .{});
-            return;
-        }
-        dumpchar(ch);
-    }
-    std.debug.print("ESC\\\n", .{});
+    const all = strescseq.buf[0..strescseq.len];
+    const s = all[0 .. std.mem.findScalar(u8, all, 0) orelse all.len];
+    dumpseq(&.{ 'E', 'S', 'C', strescseq.type }, s, "ESC\\\n");
 }
 
 fn strreset() void {
@@ -2115,6 +2411,13 @@ fn strreserve(n: usize) bool {
     const old: ?[*]u8 = if (e.buf.len == 0) null else e.buf.ptr;
     e.buf = xrealloc(u8, old, cap)[0..cap];
     return true;
+}
+
+fn strappend(s: []const u8) void {
+    const e = &strescseq;
+    if (!strreserve(e.len + s.len + 1)) return;
+    @memcpy(e.buf[e.len .. e.len + s.len], s);
+    e.len += s.len;
 }
 
 pub fn sendbreak(_: *const Arg) void {
@@ -2145,35 +2448,33 @@ pub fn externalpipe(arg: *const Arg) void {
             _ = c.dup2(to[0], c.STDIN_FILENO);
             _ = c.close(to[0]);
             _ = c.close(to[1]);
+            childsignals();
             _ = c.execvp(arg.v[0], @ptrCast(@constCast(arg.v)));
             std.debug.print("flint: execvp {s}\n", .{std.mem.span(arg.v[0].?)});
             c.perror("failed");
-            c.exit(0);
+            c._exit(1);
         },
         else => {},
     }
 
     _ = c.close(to[0]);
-    const oldsigpipe = setSignal(c.SIGPIPE, c.SIG_IGN);
-    var newline = false;
+    const lines = hist.len() + term.row;
+    var wrapped = false;
     var n: i32 = 0;
-    while (n <= HISTSIZE + 2) : (n += 1) {
-        const bp = tlineHist(n);
-        const lastpos = @min(tlinehistlen(n) + 1, term.col) - 1;
-        if (lastpos < 0) break;
-        if (lastpos == 0) continue;
-        var i: i32 = 0;
-        while (i <= lastpos) : (i += 1) {
-            if (xwrite(to[1], buf[0..glyphutf8(bp[idx(i)], &buf)]) < 0) break;
+    send: while (n < lines) : (n += 1) {
+        const bp = if (n < hist.len()) hist.line(n) else term.line[idx(n - hist.len())];
+        // One blank after the text keeps lines apart once a script joins them.
+        const len = @min(linelength(bp) + 1, term.col);
+        if (linelength(bp) == 0) continue;
+        for (bp[0..idx(len)]) |g| {
+            if ((g.mode & ATTR_WDUMMY) != 0) continue;
+            if (xwrite(to[1], buf[0..glyphutf8(g, &buf)]) < 0) break :send;
         }
-        newline = (bp[idx(lastpos)].mode & ATTR_WRAP) != 0;
-        if (newline) continue;
-        if (xwrite(to[1], "\n") < 0) break;
-        newline = false;
+        wrapped = (bp[idx(len - 1)].mode & ATTR_WRAP) != 0;
+        if (!wrapped and xwrite(to[1], "\n") < 0) break;
     }
-    if (newline) _ = xwrite(to[1], "\n");
+    if (wrapped) _ = xwrite(to[1], "\n");
     _ = c.close(to[1]);
-    _ = setSignal(c.SIGPIPE, oldsigpipe);
 }
 
 pub fn iso14755(_: *const Arg) void {
@@ -2405,7 +2706,7 @@ fn eschandle(ascii: u8) bool {
         'H' => term.tabs[idx(term.c.x)] = true,
         'M' => {
             if (term.c.y == term.top) {
-                tscrolldown(term.top, 1, true);
+                tscrolldown(term.top, 1);
             } else {
                 tmoveto(term.c.x, term.c.y - 1);
             }
@@ -2472,16 +2773,10 @@ fn graphemewiden() void {
 
     const l = term.line[idx(g.y)];
     const nx = idx(g.x + 1);
-    if ((l[nx].mode & ATTR_WIDE) != 0 and g.x + 2 < term.col) {
-        l[nx + 1].u = ' ';
-        l[nx + 1].ext = 0;
-        l[nx + 1].mode &= ~ATTR_WDUMMY;
-    }
+    if ((l[nx].mode & ATTR_WIDE) != 0) splitwide(l, nx);
     l[idx(g.x)].mode |= ATTR_WIDE;
-    l[nx].u = 0;
-    l[nx].ext = 0;
-    l[nx].mode = ATTR_WDUMMY;
-    term.dirty[idx(g.y)] = true;
+    l[nx] = dummycell(l[idx(g.x)]);
+    touch(l, nx + 1);
     g.wide = true;
 
     if (g.x + 2 < term.col) {
@@ -2493,25 +2788,36 @@ fn graphemewiden() void {
     graphememark();
 }
 
+// Columns of each character as told by wcwidth(3), filled in as they come up.
+const WIDTH_UNKNOWN = 3;
+var widths: [0x20000 / 4]u8 = @splat(0xff);
+
+fn runewidth(u: Rune) i32 {
+    if (u < 0x7f) return 1;
+    if (u >= 0x20000) return lookupwidth(u);
+    const shift: u3 = @intCast((u & 3) * 2);
+    const known = (widths[u >> 2] >> shift) & 3;
+    if (known != WIDTH_UNKNOWN) return known;
+    const w = lookupwidth(u);
+    widths[u >> 2] = (widths[u >> 2] & ~(@as(u8, 3) << shift)) | (@as(u8, @intCast(w)) << shift);
+    return w;
+}
+
+fn lookupwidth(u: Rune) i32 {
+    const w = c.wcwidth(@bitCast(u));
+    return if (w < 0) 1 else @min(w, 2);
+}
+
+// Handles one character in any state. twrite() has shorter ways for most.
 fn tputc(u: Rune) void {
     var cbuf: [UTF_SIZ]u8 = undefined;
-    var width: i32 = 1;
-    var len: usize = undefined;
-
+    var len: usize = 1;
     const control = iscontrol(u);
-    if (!isSet(MODE_UTF8) and !isSet(MODE_SIXEL)) {
-        cbuf[0] = @truncate(u);
-        width = 1;
-        len = 1;
-    } else {
+    const utf8 = isSet(MODE_UTF8) or isSet(MODE_SIXEL);
+    if (utf8) {
         len = utf8encode(u, &cbuf);
-        if (!control) {
-            width = c.wcwidth(@bitCast(u));
-            if (width == -1) {
-                cbuf = "\xef\xbf\xbd\x00".*;
-                width = 1;
-            }
-        }
+    } else {
+        cbuf[0] = @truncate(u);
     }
 
     if (isSet(MODE_PRINT)) tprinter(cbuf[0..len]);
@@ -2539,10 +2845,7 @@ fn tputc(u: Rune) void {
                 return;
             }
 
-            if (!strreserve(strescseq.len + len + 1)) return;
-
-            @memcpy(strescseq.buf[strescseq.len .. strescseq.len + len], cbuf[0..len]);
-            strescseq.len += len;
+            strappend(cbuf[0..len]);
             return;
         }
     }
@@ -2554,7 +2857,7 @@ fn tputc(u: Rune) void {
     } else if ((term.esc & ESC_START) != 0) {
         grapheme.valid = false;
         if ((term.esc & ESC_CSI) != 0) {
-            csiescseq.buf[csiescseq.len] = @truncate(u);
+            csiescseq.buf[csiescseq.len] = if (u < 0x100) @truncate(u) else '?';
             csiescseq.len += 1;
             if (between(u, 0x40, 0x7E) or csiescseq.len >= csiescseq.buf.len - 1) {
                 term.esc = 0;
@@ -2574,6 +2877,18 @@ fn tputc(u: Rune) void {
         term.esc = 0;
         return;
     }
+    tputglyph(u, if (utf8) runewidth(u) else 1);
+}
+
+// Notes that the line of the cursor goes on in the next one.
+fn markwrap() void {
+    const l = term.line[idx(term.c.y)];
+    l[idx(term.c.x)].mode |= ATTR_WRAP;
+    touch(l, idx(term.c.x) + 1);
+}
+
+// Puts a printable character at the cursor.
+fn tputglyph(u: Rune, width: i32) void {
     // Zero-width characters (combining marks, ZWJ, variation selectors) join
     // the cell of the character before them. Without one right before, they
     // are dropped: printing them into the next cell would leave stray glyphs,
@@ -2610,12 +2925,12 @@ fn tputc(u: Rune) void {
         }
     }
 
-    if (sel.ob.x != -1 and between(term.c.y, sel.ob.y, sel.oe.y)) selclear();
+    seltyped();
 
     var l = term.line[idx(term.c.y)];
     var gp = l + idx(term.c.x);
     if (isSet(MODE_WRAP) and (term.c.state & CURSOR_WRAPNEXT) != 0) {
-        gp[0].mode |= ATTR_WRAP;
+        markwrap();
         tnewline(true);
         l = term.line[idx(term.c.y)];
         gp = l + idx(term.c.x);
@@ -2624,11 +2939,14 @@ fn tputc(u: Rune) void {
     if (isSet(MODE_INSERT) and term.c.x + width < term.col) {
         const cnt = idx(term.col - term.c.x - width);
         const w = idx(width);
-        std.mem.copyBackwards(Glyph, gp[w .. w + cnt], gp[0..cnt]);
+        if ((gp[0].mode & ATTR_WDUMMY) != 0) splitwide(l, idx(term.c.x));
+        if ((gp[cnt - 1].mode & ATTR_WIDE) != 0) splitwide(l, idx(term.c.x) + cnt - 1);
+        @memmove(gp[w .. w + cnt], gp[0..cnt]);
+        touch(l, idx(term.col));
     }
 
     if (term.c.x + width > term.col) {
-        tnewline(true);
+        if (isSet(MODE_WRAP)) tnewline(true) else tmoveto(term.col - width, term.c.y);
         l = term.line[idx(term.c.y)];
         gp = l + idx(term.c.x);
     }
@@ -2645,14 +2963,9 @@ fn tputc(u: Rune) void {
     if (width == 2) {
         gp[0].mode |= ATTR_WIDE;
         if (term.c.x + 1 < term.col) {
-            if (gp[1].mode == ATTR_WIDE and term.c.x + 2 < term.col) {
-                gp[2].u = ' ';
-                gp[2].ext = 0;
-                gp[2].mode &= ~ATTR_WDUMMY;
-            }
-            gp[1].u = 0;
-            gp[1].ext = 0;
-            gp[1].mode = ATTR_WDUMMY;
+            if ((gp[1].mode & ATTR_WIDE) != 0) splitwide(l, idx(term.c.x) + 1);
+            gp[1] = dummycell(gp[0]);
+            touch(l, idx(term.c.x) + 2);
         }
     }
     if (term.c.x + width < term.col) {
@@ -2663,26 +2976,234 @@ fn tputc(u: Rune) void {
     graphememark();
 }
 
+// Drops the selection when something is printed into it.
+inline fn seltyped() void {
+    if (sel.ob.x == -1 or sel.alt != isSet(MODE_ALTSCREEN)) return;
+    if (between(term.c.y + term.scr, sel.nb.y, sel.ne.y)) selclear();
+}
+
+const Bytes = @Vector(32, u8);
+
+// Length of the printable ASCII that s starts with.
+inline fn asciirun(s: []const u8) usize {
+    var n: usize = 0;
+    while (n + 32 <= s.len) : (n += 32) {
+        const v: Bytes = s[n..][0..32].*;
+        const bad: u32 = @bitCast(v -% @as(Bytes, @splat(0x20)) >= @as(Bytes, @splat(0x5f)));
+        if (bad != 0) return n + @ctz(bad);
+    }
+    while (n < s.len and isprint(s[n])) n += 1;
+    return n;
+}
+
+// Puts a run of printable ASCII at the cursor.
+fn tputascii(s_in: []const u8) void {
+    var s = s_in;
+    if (isSet(MODE_INSERT) or grapheme.zwj or term.trantbl[idx(term.charset)] == CS_GRAPHIC0) {
+        for (s) |ch| tputglyph(ch, 1);
+        return;
+    }
+    const g0 = Glyph{ .mode = term.c.attr.mode, .fg = term.c.attr.fg, .bg = term.c.attr.bg };
+    const attr = cellvec(&g0);
+    const col = idx(term.col);
+    while (true) {
+        if ((term.c.state & CURSOR_WRAPNEXT) != 0) {
+            if (isSet(MODE_WRAP)) {
+                markwrap();
+                tnewline(true);
+            } else {
+                // They all land on the last column.
+                s = s[s.len - 1 ..];
+            }
+        }
+        seltyped();
+        const l = term.line[idx(term.c.y)];
+        const xi = idx(term.c.x);
+        const n = @min(s.len, col - xi);
+        splitwide(l, xi);
+        if (n > 1) splitwide(l, xi + n - 1);
+        for (l[xi .. xi + n], s[0..n]) |*g, ch| {
+            @as(*align(4) CellVec, @ptrCast(g)).* = attr | CellVec{ ch, 0, 0, 0 };
+        }
+        touch(l, xi + n);
+
+        const last = xi + n - 1;
+        if (last + 1 < col) {
+            term.c.x = @intCast(last + 1);
+            term.c.state &= ~CURSOR_WRAPNEXT;
+        } else {
+            term.c.x = @intCast(last);
+            term.c.state |= CURSOR_WRAPNEXT;
+        }
+        s = s[n..];
+        if (s.len == 0) {
+            grapheme = .{ .valid = true, .x = @intCast(last), .y = term.c.y };
+            graphememark();
+            return;
+        }
+    }
+}
+
+// Decodes a well-formed multibyte character. Returns 0 for anything that is
+// not one, which utf8decode() then sorts out.
+inline fn utf8fast(s: []const u8, u: *Rune) usize {
+    const b0: Rune = s[0];
+    if (s.len < 4 or b0 < 0xc2 or b0 > 0xf4) return 0;
+    const b1: Rune = s[1] ^ 0x80;
+    const b2: Rune = s[2] ^ 0x80;
+    const b3: Rune = s[3] ^ 0x80;
+    if (b0 < 0xe0) {
+        if (b1 > 0x3f) return 0;
+        u.* = (b0 & 0x1f) << 6 | b1;
+        return 2;
+    }
+    if (b0 < 0xf0) {
+        if ((b1 | b2) > 0x3f) return 0;
+        u.* = (b0 & 0x0f) << 12 | b1 << 6 | b2;
+        return if (u.* < 0x800 or between(u.*, 0xd800, 0xdfff)) 0 else 3;
+    }
+    if ((b1 | b2 | b3) > 0x3f) return 0;
+    u.* = (b0 & 0x07) << 18 | b1 << 12 | b2 << 6 | b3;
+    return if (u.* < 0x10000 or u.* > 0x10ffff) 0 else 4;
+}
+
+// Interprets output of the program. Returns how much of buf was used; what
+// is left is the start of a character whose rest has not arrived yet.
+/// Prints the part of s that is plain text, up to the first character that
+/// needs tputglyph() or is not for printing. Returns its length.
+fn tputrun(s: []const u8) usize {
+    if (isSet(MODE_INSERT) or !isSet(MODE_WRAP) or sel.ob.x != -1 or
+        term.trantbl[idx(term.charset)] == CS_GRAPHIC0 or
+        grapheme.zwj) return 0;
+
+    const narrow = Glyph{ .mode = term.c.attr.mode, .fg = term.c.attr.fg, .bg = term.c.attr.bg };
+    const attr = cellvec(&narrow);
+    const dummy = dummycell(narrow);
+    const col = idx(term.col);
+    var l = term.line[idx(term.c.y)];
+    var xi = idx(term.c.x);
+    var full = (term.c.state & CURSOR_WRAPNEXT) != 0;
+    var n: usize = 0;
+    // Whether something was printed to this line, and the last character.
+    var any = false;
+    var last: usize = 0;
+    while (n < s.len) {
+        var u: Rune = s[n];
+        var len: usize = 1;
+        var width: usize = 1;
+        if (!isprint(s[n])) {
+            len = utf8fast(s[n..], &u);
+            if (len == 0 or u < 0xa0 or between(u, 0x1F1E6, 0x1F3FF)) break;
+            width = idx(runewidth(u));
+            if (width == 0) break;
+        }
+        if (full or xi + width > col) {
+            if (any) endrun(l, xi, last, full);
+            if (width > col) break;
+            if (full) markwrap();
+            tnewline(true);
+            l = term.line[idx(term.c.y)];
+            xi = 0;
+            full = false;
+            any = false;
+        }
+        if (!any) splitwide(l, xi);
+        any = true;
+        var mode: u32 = 0;
+        if (width == 2) {
+            mode = ATTR_WIDE;
+            l[xi + 1] = dummy;
+        }
+        if (boxdraw.isboxdraw(u)) mode |= ATTR_BOXDRAW;
+        @as(*align(4) CellVec, @ptrCast(l + xi)).* = attr | CellVec{ u, mode, 0, 0 };
+        last = xi;
+        xi += width;
+        full = xi == col;
+        n += len;
+    }
+    if (any) endrun(l, xi, last, full);
+    return n;
+}
+
+// Puts the cursor after what tputrun() printed up to column xi.
+fn endrun(l: Line, xi: usize, last: usize, full: bool) void {
+    // It may have covered the left half of a wide character.
+    if (!full and (l[xi].mode & ATTR_WDUMMY) != 0) {
+        l[xi].u = ' ';
+        l[xi].ext = 0;
+        l[xi].mode &= ~ATTR_WDUMMY;
+    }
+    touch(l, xi);
+    term.c.x = @intCast(if (full) last else xi);
+    if (full) term.c.state |= CURSOR_WRAPNEXT else term.c.state &= ~CURSOR_WRAPNEXT;
+    grapheme = .{ .valid = true, .x = @intCast(last), .y = term.c.y, .wide = (l[last].mode & ATTR_WIDE) != 0 };
+    graphememark();
+}
+
 fn twrite(buf: []const u8, show_ctrl: bool) usize {
     var n: usize = 0;
     while (n < buf.len) {
-        if (!show_ctrl and isSet(MODE_SIXEL) and (term.esc & ESC_STR) != 0) {
-            var e = n;
-            while (e < buf.len and !issixelterm(buf[e])) e += 1;
-            if (e > n) {
-                sixelappend(buf[n..e]);
-                n = e;
-                continue;
+        var u: Rune = undefined;
+        if (!show_ctrl) {
+            if (isSet(MODE_SIXEL) and (term.esc & ESC_STR) != 0) {
+                const e = n + capturerun(buf[n..]);
+                if (e > n) {
+                    sixelappend(buf[n..e]);
+                    n = e;
+                    continue;
+                }
+            } else if (term.esc == 0 and (term.mode & (MODE_UTF8 | MODE_PRINT | MODE_SIXEL)) == MODE_UTF8) {
+                const b = buf[n];
+                if (isprint(b)) {
+                    const len = asciirun(buf[n..]);
+                    tputascii(buf[n .. n + len]);
+                    n += len;
+                    continue;
+                }
+                if (b == 0x1b) {
+                    if (n + 1 < buf.len and buf[n + 1] == '[') {
+                        const len = csiparsefast(buf[n + 2 ..]);
+                        if (len > 0) {
+                            grapheme.valid = false;
+                            csihandle();
+                            n += len + 2;
+                            continue;
+                        }
+                    }
+                } else if (b < 0x20) {
+                    grapheme.valid = false;
+                    tcontrolcode(b);
+                    n += 1;
+                    continue;
+                } else {
+                    const run = tputrun(buf[n..]);
+                    if (run > 0) {
+                        n += run;
+                        continue;
+                    }
+                    const len = utf8fast(buf[n..], &u);
+                    if (len > 0 and u >= 0xa0) {
+                        tputglyph(u, runewidth(u));
+                        n += len;
+                        continue;
+                    }
+                }
+            } else if ((term.esc & ESC_STR) != 0 and strescseq.len > 0 and strescseq.type != 'P' and !isSet(MODE_PRINT)) {
+                const len = asciirun(buf[n..]);
+                if (len > 0) {
+                    strappend(buf[n .. n + len]);
+                    n += len;
+                    continue;
+                }
             }
         }
-        var u: Rune = undefined;
-        var charsize: usize = undefined;
+
+        var charsize: usize = 1;
         if (isSet(MODE_UTF8) and !isSet(MODE_SIXEL)) {
             charsize = utf8decode(buf[n..], &u);
             if (charsize == 0) break;
         } else {
             u = buf[n];
-            charsize = 1;
         }
         if (show_ctrl and iscontrol(u)) {
             if ((u & 0x80) != 0) {
@@ -2700,86 +3221,79 @@ fn twrite(buf: []const u8, show_ctrl: bool) usize {
     return n;
 }
 
-pub fn tresize(col_in: i32, row: i32) void {
-    const tmp = col_in;
-    if (term.maxcol == 0) term.maxcol = term.col;
-    const col = @max(col_in, term.maxcol);
-    const minrow = @min(row, term.row);
-    const mincol = @min(col, term.maxcol);
-    const first = term.row == 0;
-
-    if (col < 1 or row < 1) {
-        std.debug.print("tresize: error resizing to {d}x{d}\n", .{ col, row });
+pub fn tresize(newcol: i32, row: i32) void {
+    if (newcol < 1 or row < 1) {
+        std.debug.print("tresize: error resizing to {d}x{d}\n", .{ newcol, row });
         return;
     }
+    // Cells past the right edge are kept for when the window grows again.
+    const oldcol = term.maxcol;
+    const oldrow = term.row;
+    const col = @max(newcol, oldcol);
+    const first = oldrow == 0;
+    if (!first) selclear();
 
-    var i: i32 = 0;
-    while (i <= term.c.y - row) : (i += 1) {
-        c.free(term.line[idx(i)]);
-        c.free(term.alt[idx(i)]);
+    // Slide the screen up to keep the cursor in it.
+    const slide: i32 = if (first) 0 else @max(0, term.c.y - row + 1);
+    if (slide > 0) {
+        const main = if (isSet(MODE_ALTSCREEN)) term.alt else term.line;
+        for (main[0..idx(slide)]) |l| hist.push(l);
+        for ([_][*]Line{ term.line, term.alt }) |ls| {
+            for (ls[0..idx(slide)]) |l| linefree(l);
+            std.mem.copyForwards(Line, ls[0..idx(oldrow - slide)], ls[idx(slide)..idx(oldrow)]);
+        }
+        shiftallimages(-slide);
     }
-    if (i > 0) {
-        const r = idx(row);
-        const s = idx(i);
-        std.mem.copyForwards(Line, term.line[0..r], term.line[s .. s + r]);
-        std.mem.copyForwards(Line, term.alt[0..r], term.alt[s .. s + r]);
-        shiftallimages(-i);
-    }
-    i += row;
-    while (i < term.row) : (i += 1) {
-        c.free(term.line[idx(i)]);
-        c.free(term.alt[idx(i)]);
-    }
-
-    term.line = xrealloc(Line, if (first) null else term.line, idx(row));
-    term.alt = xrealloc(Line, if (first) null else term.alt, idx(row));
-    term.dirty = xrealloc(bool, if (first) null else term.dirty, idx(row));
-    term.tabs = xrealloc(bool, if (first) null else term.tabs, idx(col));
-
-    for (&term.hist) |*h| {
-        h.* = xrealloc(Glyph, if (first) null else h.*, idx(col));
-        var j = mincol;
-        while (j < col) : (j += 1) {
-            h.*[idx(j)] = term.c.attr;
-            h.*[idx(j)].u = ' ';
-            h.*[idx(j)].ext = 0;
+    const keep: i32 = @min(row, oldrow - slide);
+    if (!first) {
+        for ([_][*]Line{ term.line, term.alt }) |ls| {
+            for (ls[idx(keep)..idx(oldrow - slide)]) |l| linefree(l);
         }
     }
 
-    i = 0;
-    while (i < minrow) : (i += 1) {
-        term.line[idx(i)] = xrealloc(Glyph, term.line[idx(i)], idx(col));
-        term.alt[idx(i)] = xrealloc(Glyph, term.alt[idx(i)], idx(col));
+    inline for (.{ &term.line, &term.alt }, .{ &term.linebase, &term.altbase }) |ls, base| {
+        const new = xmalloc(Line, linecap(idx(row)));
+        if (!first) {
+            @memcpy(new[0..idx(keep)], ls.*[0..idx(keep)]);
+            c.free(@ptrCast(base.*));
+        }
+        ls.* = new;
+        base.* = new;
+        for (ls.*[0..idx(row)], 0..) |*l, i| {
+            if (i < keep) {
+                if (col > oldcol) l.* = linealloc(l.*, idx(oldcol), idx(col));
+            } else {
+                l.* = linealloc(null, 0, idx(col));
+            }
+            const li = lineinfo(l.*);
+            li.dirty = true;
+            li.shown = -1;
+        }
     }
+    owner = xrealloc(?Line, if (first) null else owner, idx(row));
+    @memset(owner[0..idx(row)], null);
 
-    while (i < row) : (i += 1) {
-        term.line[idx(i)] = xmalloc(Glyph, idx(col));
-        term.alt[idx(i)] = xmalloc(Glyph, idx(col));
-    }
-
-    if (col > term.maxcol) {
-        var bp = term.maxcol;
+    if (col > oldcol) {
+        term.tabs = xrealloc(bool, if (first) null else term.tabs, idx(col));
+        var bp = oldcol;
         @memset(term.tabs[idx(bp)..idx(col)], false);
-        bp -= 1;
-        while (bp > 0 and !term.tabs[idx(bp)]) bp -= 1;
         if (config.tabspaces > 0) {
-            bp += @intCast(config.tabspaces);
+            bp -= 1;
+            while (bp > 0 and !term.tabs[idx(bp)]) bp -= 1;
+            bp = @max(bp, 0) + @as(i32, @intCast(config.tabspaces));
             while (bp < col) : (bp += @intCast(config.tabspaces)) term.tabs[idx(bp)] = true;
         }
     }
-    term.col = tmp;
+    term.col = newcol;
     term.maxcol = col;
     term.row = row;
     tsetscroll(0, row - 1);
     tmoveto(term.c.x, term.c.y);
-    const saved = term.c;
-    for (0..2) |_| {
-        if (mincol < col and 0 < minrow) tclearregion(mincol, 0, col - 1, minrow - 1);
-        if (0 < col and minrow < row) tclearregion(0, minrow, col - 1, row - 1);
-        tswapscreen();
-        tcursor(CURSOR_LOAD);
+    for (&saved_cursors) |*sc| {
+        sc.x = limit(sc.x, 0, newcol - 1);
+        sc.y = limit(sc.y - slide, 0, row - 1);
     }
-    term.c = saved;
+    term.scr = @min(term.scr, histlen());
     smoothreset();
 }
 
@@ -2787,52 +3301,125 @@ pub fn resettitle() void {
     x.xsettitle(null);
 }
 
-fn drawregion(x1: i32, y1: i32, x2: i32, y2: i32) void {
-    if (scrollpx > 0) x.xdrawline(tline(y1 - 1), x1, y1 - 1, x2);
-    var y = y1;
-    while (y < y2) : (y += 1) {
-        if (!term.dirty[idx(y)]) continue;
-        term.dirty[idx(y)] = false;
-        x.xdrawline(tline(y), x1, y, x2);
+// The line whose pixels are in each row of the window.
+var owner: [*]?Line = undefined;
+
+// What the cursor looked like when it was last drawn, and on which line.
+const CursorView = struct {
+    line: ?Line = null,
+    x: i32 = 0,
+    look: u32 = 0,
+};
+var drawncursor: CursorView = .{};
+var drawnoffset: i32 = 0;
+
+/// Forgets what is in the window, so that the next draw() draws all of it.
+pub fn forgetdrawn() void {
+    if (term.row == 0) return;
+    @memset(owner[0..idx(term.row)], null);
+    drawncursor = .{};
+}
+
+// Whether the pixels of l can be taken from another row.
+fn drawnat(l: Line) ?i32 {
+    const li = lineinfo(l);
+    if (li.dirty or !between(li.shown, 0, term.row - 1)) return null;
+    return if (owner[idx(li.shown)] == l) li.shown else null;
+}
+
+// Scrolls what is already in the window instead of drawing it again. Only
+// done when all the lines that moved did so by the same distance.
+fn movelines() void {
+    var by: i32 = 0;
+    var y: i32 = 0;
+    while (y < term.row) : (y += 1) {
+        const l = tline(y);
+        if (owner[idx(y)] == l) continue;
+        const from = drawnat(l) orelse continue;
+        if (by == 0) by = from - y;
+        if (from - y != by) return;
+    }
+    if (by == 0) return;
+
+    // Go in the direction that reads every row before it is written.
+    y = if (by > 0) 0 else term.row - 1;
+    const step: i32 = if (by > 0) 1 else -1;
+    while (between(y, 0, term.row - 1)) {
+        const start = y;
+        while (between(y, 0, term.row - 1)) : (y += step) {
+            const l = tline(y);
+            if (owner[idx(y)] == l or drawnat(l) == null) break;
+        }
+        const n: i32 = @intCast(@abs(y - start));
+        if (n == 0) {
+            y += step;
+            continue;
+        }
+        const top = @min(start, y - step);
+        x.xmoverows(top + by, top, n);
+        // Only now: the rows of a block take their pixels from each other.
+        for (idx(top)..idx(top + n)) |i| {
+            const l = tline(@intCast(i));
+            owner[i] = l;
+            lineinfo(l).shown = @intCast(i);
+        }
     }
 }
 
 pub fn draw() void {
-    var cx = term.c.x;
-
     if (!x.xstartdraw()) return;
 
-    term.ocx = limit(term.ocx, 0, term.col - 1);
-    term.ocy = limit(term.ocy, 0, term.row - 1);
-    if ((term.line[idx(term.ocy)][idx(term.ocx)].mode & ATTR_WDUMMY) != 0 and term.ocx > 0)
-        term.ocx -= 1;
-    if ((term.line[idx(term.c.y)][idx(cx)].mode & ATTR_WDUMMY) != 0 and cx > 0)
-        cx -= 1;
+    var cx = term.c.x;
+    const cl = term.line[idx(term.c.y)];
+    if ((cl[idx(cx)].mode & ATTR_WDUMMY) != 0 and cx > 0) cx -= 1;
 
-    dirtyimagerows();
-    drawregion(0, 0, term.col, term.row);
-    if (term.scr == 0 and scrollpx == 0) {
-        x.xdrawcursor(cx, term.c.y, term.line[idx(term.c.y)][idx(cx)], term.ocx, term.ocy, term.line[idx(term.ocy)][idx(term.ocx)], term.line[idx(term.ocy)], term.col);
+    // Redraw the lines the cursor leaves or changes on.
+    const wantcursor = term.scr == 0 and scrollpx == 0;
+    const cv: CursorView = if (wantcursor) .{ .line = cl, .x = cx, .look = x.xcursorlook() } else .{};
+    if (!std.meta.eql(cv, drawncursor)) {
+        if (drawncursor.line) |l| lineinfo(l).dirty = true;
+        lineinfo(cl).dirty = true;
     }
-    term.ocx = cx;
-    term.ocy = term.c.y;
-    drawimages(true);
-    drawimages(false);
-    if (scrollpx != 0) x.xclearborders();
+
+    if (scrollpx != drawnoffset) forgetdrawn();
+    drawnoffset = scrollpx;
+    if (scrollpx > 0) x.xdrawline(tline(-1), -1, false);
+    if (sel.ob.x == -1 and nimages == 0 and scrollpx == 0) movelines();
+
+    if (nimages > 0) dirtyimagerows();
+    var redrawcursor = false;
+    for (0..idx(term.row)) |i| {
+        const y: i32 = @intCast(i);
+        const l = tline(y);
+        const li = lineinfo(l);
+        if (!li.dirty and owner[i] == l) continue;
+        li.dirty = false;
+        li.shown = y;
+        owner[i] = l;
+        x.xdrawline(l, y, false);
+        if (l == cl) redrawcursor = true;
+    }
+    if (wantcursor and redrawcursor) x.xdrawcursor(cx, term.c.y, cl[idx(cx)]);
+    drawncursor = cv;
+
+    if (nimages > 0) {
+        drawimages(true);
+        drawimages(false);
+    }
     x.xfinishdraw();
 
-    var now: c.struct_timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
-    if (config.ximspot_update_interval != 0 and
-        timediff(now, term.last_ximspot_update) > @as(f64, @floatFromInt(config.ximspot_update_interval)))
-    {
-        x.xximspot(term.ocx, term.ocy);
-        term.last_ximspot_update = now;
+    if (config.ximspot_update_interval != 0) {
+        var now: c.struct_timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
+        if (timediff(now, term.last_ximspot_update) > @as(f64, @floatFromInt(config.ximspot_update_interval))) {
+            x.xximspot(cx, term.c.y);
+            term.last_ximspot_update = now;
+        }
     }
 }
 
 pub fn redraw() void {
-    tfulldirt();
+    forgetdrawn();
     draw();
 }
 
@@ -2840,7 +3427,10 @@ const MAX_IMAGES = 256;
 const MAX_SIXEL_DATA = 64 * 1024 * 1024;
 
 pub const Image = struct {
-    handle: x.ImageHandle,
+    pixmap: *x.Pixmap,
+    /// The part of it that is shown.
+    srcx: i32,
+    srcy: i32,
     width: i32,
     height: i32,
     col: i32,
@@ -2884,6 +3474,19 @@ fn capturefinish() void {
 
 fn issixelterm(b: u8) bool {
     return b == 0x07 or b == 0x18 or b == 0x1a or b == 0x1b or (b >= 0x80 and b <= 0x9f);
+}
+
+// Length of the image data that s starts with.
+fn capturerun(s: []const u8) usize {
+    var n: usize = 0;
+    while (n < s.len) {
+        // Nearly all of it is printable.
+        const k = asciirun(s[n..]);
+        n += k;
+        if (n == s.len or issixelterm(s[n])) return n;
+        n += 1;
+    }
+    return n;
 }
 
 fn strisparams() bool {
@@ -2933,8 +3536,7 @@ fn sixelfinish() void {
     }
     if (sixeloverflow or sixellen == 0) return;
     const img = sixel.decode(sixelbuf.?[0..sixellen], sixeltransparent) orelse return;
-    defer img.deinit();
-    _ = placepixels(img.pixels, img.width, img.height, .{});
+    placeimage(img, .{});
 }
 
 fn imagerows(img: *const Image) i32 {
@@ -2957,7 +3559,7 @@ fn dirtyimage(img: *const Image) void {
 
 fn deleteimage(i: usize) void {
     dirtyimage(&images[i]);
-    x.xfreeimage(images[i].handle);
+    images[i].pixmap.unref();
     std.mem.copyForwards(Image, images[i .. nimages - 1], images[i + 1 .. nimages]);
     nimages -= 1;
 }
@@ -2975,10 +3577,15 @@ pub const Placement = struct {
     xoff: i32 = 0,
     yoff: i32 = 0,
     cursor: CursorMove = .below,
+    /// What to show of the image; all of it if the width is 0.
+    srcx: u32 = 0,
+    srcy: u32 = 0,
+    srcw: u32 = 0,
+    srch: u32 = 0,
 };
 
-pub fn placepixels(pixels: [*]u32, w: u32, h: u32, pl: Placement) bool {
-    const handle = x.xcreateimage(pixels, w, h) orelse return false;
+/// Puts an image at the cursor. Takes over a reference to it.
+pub fn placeimage(pixmap: *x.Pixmap, pl: Placement) void {
     if (pl.kid != 0 and pl.pid != 0) {
         var i = nimages;
         while (i > 0) {
@@ -2988,9 +3595,11 @@ pub fn placepixels(pixels: [*]u32, w: u32, h: u32, pl: Placement) bool {
     }
     if (nimages == MAX_IMAGES) deleteimage(0);
     images[nimages] = .{
-        .handle = handle,
-        .width = @intCast(w),
-        .height = @intCast(h),
+        .pixmap = pixmap,
+        .srcx = @intCast(pl.srcx),
+        .srcy = @intCast(pl.srcy),
+        .width = @intCast(if (pl.srcw == 0) pixmap.w else pl.srcw),
+        .height = @intCast(if (pl.srcw == 0) pixmap.h else pl.srch),
         .col = term.c.x,
         .row = term.c.y,
         .alt = isSet(MODE_ALTSCREEN),
@@ -3019,7 +3628,6 @@ pub fn placepixels(pixels: [*]u32, w: u32, h: u32, pl: Placement) bool {
         },
         .none => {},
     }
-    return true;
 }
 
 pub const KittyDelete = struct {
@@ -3088,6 +3696,14 @@ fn clearimages(y1: i32, y2: i32) void {
     }
 }
 
+fn clearscrolledimages() void {
+    var i = nimages;
+    while (i > 0) {
+        i -= 1;
+        if (!images[i].alt and images[i].row + imagerows(&images[i]) <= 0) deleteimage(i);
+    }
+}
+
 fn scrollimages(orig: i32, n: i32, copyhist: bool) void {
     const intohist = copyhist and orig == 0;
     var i = nimages;
@@ -3132,8 +3748,8 @@ fn visiblerows(img: *const Image) ?[2]i32 {
 var imgdraw: [MAX_IMAGES]bool = undefined;
 
 fn rowtouched(y: i32) bool {
-    if (term.dirty[idx(y)]) return true;
-    return term.scr == 0 and (y == term.ocy or y == term.c.y);
+    const l = tline(y);
+    return lineinfo(l).dirty or owner[idx(y)] != l;
 }
 
 fn dirtyimagerows() void {
@@ -3170,12 +3786,12 @@ fn drawimages(below: bool) void {
         if (!imgdraw[oi] or (img.z < 0) != below) continue;
         const rows = visiblerows(img) orelse continue;
         const row = img.row + term.scr;
-        x.xdrawimage(img.handle, img.width, img.height, img.col * cell.w + img.xoff, row * cell.h + img.yoff + scrollpx);
+        x.xdrawimage(img.pixmap, img.srcx, img.srcy, img.width, img.height, img.col * cell.w + img.xoff, row * cell.h + img.yoff + scrollpx);
         textrows = .{ @min(textrows[0], rows[0]), @max(textrows[1], rows[1]) };
     }
     if (below) {
         var y = textrows[0];
-        while (y <= textrows[1]) : (y += 1) x.xdrawlinefg(tline(y), 0, y, term.col);
+        while (y <= textrows[1]) : (y += 1) x.xdrawline(tline(y), y, true);
     }
 }
 
